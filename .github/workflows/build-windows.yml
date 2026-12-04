@@ -7,16 +7,15 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout code
+      - name: Checkout code + submodules
         uses: actions/checkout@v7
-
-      - name: Checkout asset submodule
-        run: git submodule update --init --depth 1 src/libs/AppUi/VpnHood.AppUi.Assets.Classic
+        with:
+          submodules: recursive
 
       - name: Setup .NET 11
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 11.0.100a
+          dotnet-version: 11.0.100
 
       - name: Install wasm-tools workload
         run: dotnet workload install wasm-tools

@@ -44,11 +44,5 @@
 		<ProjectReference Include="..\..\..\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\VpnHood.AppUi.Avalonia.Classic.csproj" />
 	</ItemGroup>
 
-	<!-- The assets folder - the images, flags, fonts, documents and words every UI draws from - placed the way
-	     this platform reads files: the same targets a package reference of VpnHood.AppUi.Assets.Classic imports. -->
-	<Import Project="..\..\..\libs\AppUi\VpnHood.AppUi.Assets.Classic\buildTransitive\VpnHood.AppUi.Assets.Classic.targets" />
-	<!-- The page the web host serves - the Avalonia UI's browser build - placed the same way: the same
-	     targets a package reference of VpnHood.AppUi.Avalonia.Classic imports; the head
-	     reads it at "assets/web-root.zip". -->
-	<Import Project="..\..\..\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\buildTransitive\VpnHood.AppUi.Avalonia.Classic.targets" />
+
 </Project>

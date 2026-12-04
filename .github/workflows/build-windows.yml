@@ -1,0 +1,39 @@
+name: Build Windows Client
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code (tu fork)
+        uses: actions/checkout@v7
+
+      - name: Checkout asset submodule
+        run: git submodule update --init --depth 1 src/libs/AppUi/VpnHood.AppUi.Assets.Classic
+
+      - name: Setup .NET 11
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.100
+
+      - name: Install wasm-tools workload
+        run: dotnet workload install wasm-tools
+
+      - name: Build browser page (web-root.zip)
+        shell: pwsh
+        working-directory: src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic.Browser
+        run: & ./_publish.ps1
+
+      - name: Build Windows app (publish + package)
+        shell: pwsh
+        working-directory: src/apps/Client/Client.Windows.Web
+        run: & ./_publish.ps1 -stage all
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vpnhood-client-windows
+          path: pub/bin/**/VpnHoodClient/windows-web/**
+          retention-days: 5

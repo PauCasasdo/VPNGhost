@@ -1,0 +1,34 @@
+<Project>
+
+  <!--
+    MSBuild imports only the NEAREST Directory.Build.props walking up from a csproj, so this file
+    shadows the repo's root one. Import that first or every app in this folder silently loses
+    $(Version), $(VhDir) and $(VhUserDir) — and the heads embed their private appsettings and their
+    default access key from $(VhUserDir), so they would build green and ship with neither.
+  -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+
+  <!--
+    NO APP IS EVER A NUGET PACKAGE.
+
+    pub/lib/Publish-NugetPackages.ps1 packs only the libraries, the projects under src/libs/, so it
+    never meets a head; this opt-out is the second guard. When it packed every project under src/ that
+    had not opted out, the iOS app and its network extension, missing the opt-out, were published as
+    vpnhood.app.client.ios, vpnhood.app.client.ios.extension and vpnhood.app.connect.ios, up to
+    8.1.845.8, each with a dependency on projects that are not packages at all.
+
+    Sixteen per-project copies of one line could not hold that rule, because the seventeenth head is
+    written by someone who did not know it existed. This covers the folder and everything added to
+    it. The per-project lines stay as the local statement of the same fact.
+  -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- The libraries' XML doc files are for developers: a publish leaves them out, or every installer would
+       carry one beside each library. -->
+  <PropertyGroup>
+    <PublishDocumentationFiles>false</PublishDocumentationFiles>
+  </PropertyGroup>
+
+</Project>

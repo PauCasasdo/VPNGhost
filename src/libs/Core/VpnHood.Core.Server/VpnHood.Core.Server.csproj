@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>The VpnHood VPN server engine: it takes its configuration from its access manager, listens for clients, and carries their sessions.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Core.Filtering.Abstractions\VpnHood.Core.Filtering.Abstractions.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Quic.Abstractions\VpnHood.Net.Quic.Abstractions.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Http3\VpnHood.Net.Http3.csproj" />
+		<ProjectReference Include="..\VpnHood.Core.Tunneling\VpnHood.Core.Tunneling.csproj" />
+		<ProjectReference Include="..\VpnHood.Core.Server.Access\VpnHood.Core.Server.Access.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.VpnAdapters.Abstractions\VpnHood.Net.VpnAdapters.Abstractions.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="VpnHood.Test" />
+		<InternalsVisibleTo Include="VpnHood.Test.KestrelParity" />
+		<InternalsVisibleTo Include="VpnHood.AppLogic.Test" />
+	</ItemGroup>
+
+</Project>

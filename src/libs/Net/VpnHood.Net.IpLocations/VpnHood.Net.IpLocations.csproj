@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>Finds where an IP address is: online providers (ipapi.co, ipinfo.io, ip2location.io, internetdata.io, Cloudflare), a local database of country ranges, and composites that try them in turn.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Net.Toolkit\VpnHood.Net.Toolkit.csproj" />
+	</ItemGroup>
+
+</Project>

@@ -1,0 +1,134 @@
+name: _build_app_windows (reusable)
+
+# Builds the Windows setup (client/connect; NSIS, pub/lib/vh-installer/win/install-client.nsi) from the
+# vpnhood/VpnHood monorepo (checked out into code/). Called by publish_app.yml. Two-stage publish/package
+# for clearer CI logs. Uploads `<app>-windows`. AZURE_SIGNING_* is
+# optional as a PAIR: both present -> signed; both absent -> unsigned + warning; exactly one present
+# -> the build FAILS, because a half-configured signer ships an unsigned installer from a green run.
+# Secrets arrive via `secrets: inherit`.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: "client | connect"
+        type: string
+        required: true
+      code_ref:
+        type: string
+        required: false
+        default: ""
+
+env:
+  CODE_REPO: vpnhood/VpnHood
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      PKG: ${{ inputs.app == 'connect' && 'VpnHoodConnect' || 'VpnHoodClient' }}
+      PREFIX: ${{ inputs.app == 'connect' && 'Connect' || 'Client' }}
+      # The release repo drives every generated install/update URL (Resolve-PublishRepo otherwise falls
+      # back to GITHUB_REPOSITORY, i.e. the CALLER). When the publishing repo is not the release repo —
+      # the client publishes from Vpnhood.App.Client but releases into vpnhood/VpnHood — the BUILDS must
+      # honour the same override the release job uses, or the shipped JSON points at a repo with no
+      # releases and in-app update breaks with nothing going red.
+      VH_PUBLISH_REPO: ${{ inputs.app != 'connect' && (vars.VH_PUBLISH_REPO || github.repository) || '' }}
+      VH_CONNECT_PUBLISH_REPO: ${{ inputs.app == 'connect' && (vars.VH_CONNECT_PUBLISH_REPO || vars.VH_PUBLISH_REPO || github.repository) || '' }}
+      AZURE_SIGNING_CREDENTIAL: ${{ secrets.AZURE_SIGNING_CREDENTIAL }}
+      AZURE_SIGNING_TARGET: ${{ vars.AZURE_SIGNING_TARGET || secrets.AZURE_SIGNING_TARGET }}
+      # Connect embeds a default server access key. Keys are per-entitlement: Windows has no ads, so it
+      # uses the 'premium' key shared by every ad-free distribution. Empty/unused for the client.
+      ACCESS_KEY_PREMIUM: ${{ secrets.ACCESS_KEY_PREMIUM }}
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      # The look's package (VpnHood.AppUi.Assets.Classic) is a submodule whose targets every head
+      # imports; fastlane/, the other submodule, stays out.
+      - name: Check out the asset submodule
+        run: git -C code submodule update --init --depth 1 src/libs/AppUi/VpnHood.AppUi.Assets.Classic
+      # The SDK global.json names, by its version: setup-dotnet reads that file's rollForward
+      # latestMajor as the LTS channel and installs .NET 10 instead.
+      - name: Read the SDK version global.json names
+        id: sdk
+        shell: pwsh
+        run: '"version=$((Get-Content code/global.json -Raw | ConvertFrom-Json).sdk.version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-dotnet@v6
+        with: { dotnet-version: "${{ steps.sdk.outputs.version }}" }
+      - name: Resolve module dir
+        shell: pwsh
+        run: |
+          $v = Get-Content "$env:GITHUB_WORKSPACE/code/pub/PubVersion.json" | ConvertFrom-Json
+          $tag = "v$($v.Version)" + ($(if ($v.Prerelease) { "-prerelease" } else { "" }))
+          "MODULE_DIR=code/pub/bin/$tag/$env:PKG/windows-web" | Out-File -FilePath $env:GITHUB_ENV -Append
+      # makensis builds the setup; the runner image usually has NSIS, else Chocolatey installs it
+      - name: Set up NSIS
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Could not install NSIS (choco exit $LASTEXITCODE)." }
+          }
+      # Windows has no ads, so it embeds the 'premium' key shared by every ad-free distribution. When the
+      # secret is absent nothing is written and the strict guard in the publish script (Assert-DefaultAccessKey)
+      # FAILS the build — a Connect installer with no default server opens on an empty server list, which
+      # is exactly how 8.1.838-prerelease shipped.
+      - name: Write default access key (connect)
+        if: inputs.app == 'connect'
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ACCESS_KEY_PREMIUM)) { return }
+          $d = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $d -Force | Out-Null
+          $env:ACCESS_KEY_PREMIUM | Out-File (Join-Path $d "access_key_premium.txt") -Encoding ascii -Force -NoNewline
+      # publish.json is the strict-mode switch (see pub/lib/AppPublishConfig.ps1). Without it the Windows
+      # build silently skipped every .user guard, so a missing appsettings/access key went unnoticed.
+      - name: Write publish.json
+        if: vars.PUBLISH != ''
+        shell: pwsh
+        env: { PUBLISH: "${{ vars.PUBLISH }}" }
+        run: |
+          $u = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $u -Force | Out-Null
+          $env:PUBLISH | Out-File (Join-Path $u "publish.json") -Encoding utf8 -Force
+      - name: Write appsettings
+        shell: pwsh
+        env:
+          APPSETTINGS: "${{ vars.APPSETTINGS }}"
+          PUBLISH: "${{ vars.PUBLISH }}"
+        run: |
+          # publish.json (present when the PUBLISH var is set) turns on strict mode, which REQUIRES the
+          # shared appsettings — a missing secret must fail the Windows build loudly. Without it (a fork
+          # with no PUBLISH var) the build is non-strict, so warn and continue.
+          if ([string]::IsNullOrWhiteSpace($env:APPSETTINGS)) {
+            if (-not [string]::IsNullOrWhiteSpace($env:PUBLISH)) {
+              throw "APPSETTINGS variable is not set, but a strict Windows publish (publish.json present) requires .user/$env:PKG/appsettings.json."
+            }
+            Write-Host "::warning::APPSETTINGS not set and no publish.json; building Windows with default appsettings."
+            return
+          }
+          $u = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $u -Force | Out-Null
+          $env:APPSETTINGS | Out-File (Join-Path $u "appsettings.json") -Encoding utf8 -Force
+      - name: Place the browser page (built once by publish_app's build-browser job)
+        uses: actions/download-artifact@v8
+        with:
+          name: browser-page
+          path: code/src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic/buildTransitive
+      - name: Build Windows binary (dotnet publish)
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.Windows.Web/_publish.ps1" -stage publish
+      - name: Package Windows setup (NSIS)
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.Windows.Web/_publish.ps1" -stage package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.app }}-windows
+          if-no-files-found: error
+          retention-days: 1
+          path: ${{ env.MODULE_DIR }}/**

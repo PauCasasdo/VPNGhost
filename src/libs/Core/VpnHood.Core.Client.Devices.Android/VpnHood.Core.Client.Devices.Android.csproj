@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>VpnHood client device provider for Android: the app's side, and what its VPN service shares</Description>
+		<TargetFramework>net11.0-android37.0</TargetFramework>
+		<SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Core.Client.Devices.Abstractions\VpnHood.Core.Client.Devices.Abstractions.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Quic.Android\VpnHood.Net.Quic.Android.csproj" />
+	</ItemGroup>
+</Project>

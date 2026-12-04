@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+        <Description>General-purpose .NET helpers, used across VpnHood and usable in any project: IP networks and ranges, collections, streams, JSON converters, API clients, jobs and trackers.</Description>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+	</ItemGroup>
+
+	<!-- No project reference: every other project builds on this one (docs/implementation-rules.md, rule 26). -->
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="VpnHood.Test" />
+	</ItemGroup>
+
+</Project>

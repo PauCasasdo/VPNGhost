@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>Domain filtering at the packet level, by the server name in each TLS connection's SNI.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Core.Filtering.Abstractions\VpnHood.Core.Filtering.Abstractions.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Packets\VpnHood.Net.Packets.csproj" />
+		<InternalsVisibleTo Include="VpnHood.Test" />
+	</ItemGroup>
+
+</Project>

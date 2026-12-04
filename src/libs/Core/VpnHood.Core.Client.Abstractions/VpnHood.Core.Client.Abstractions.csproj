@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>What a VpnHood client is told and reports, shared by the app and its VPN service: the connection's options, the client's state, its DNS, and the errors a connection ends with.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+	  <ProjectReference Include="..\VpnHood.Core.Common\VpnHood.Core.Common.csproj" />
+	  <ProjectReference Include="..\VpnHood.Core.Filtering.Abstractions\VpnHood.Core.Filtering.Abstractions.csproj" />
+	  <ProjectReference Include="..\VpnHood.Core.Proxies.Management.Abstractions\VpnHood.Core.Proxies.Management.Abstractions.csproj" />
+	</ItemGroup>
+</Project>

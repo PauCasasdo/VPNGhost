@@ -1,0 +1,159 @@
+name: Publish Listing · App Store (module)
+
+# Pushes ONE app's App Store LISTING — never a binary. Called by publish_listing.yml. Like every
+# reusable workflow here it runs in the ORIGINAL caller's context, so a bare checkout lands on
+# whichever store-asset repo started the run (Vpnhood.App.Client / Vpnhood.App.Connect) and reads
+# that repo's fastlane/ tree and ios upload_metadata lane.
+#
+# The push is split in two on purpose:
+#   text        fastlane deliver (skip_screenshots) — small payload, reliable.
+#   screenshots store-asc-screenshots.mjs — a checksum SYNC, not deliver.
+# deliver's own screenshot mode deletes every screenshot on the version and re-creates all of them
+# each run; Apple's deletes are eventually consistent, so a re-created file can collide with a
+# half-deleted ghost, the API 500s that write, and deliver retries forever — that wedged this
+# workflow four times, and a cancelled run then leaves the surviving screenshots scrambled (they
+# sit in upload-completion order). The sync tool touches only files that actually differ (by
+# fileName + sourceFileChecksum), retries 5xx with backoff, restores display order, and names the
+# exact file if one fails. An unchanged listing is a no-op in seconds.
+#
+# Missing credentials are NOT an error. A fork may ship on Google Play and not the App Store, so an
+# absent key warns, reports published=false and stays green — the convention documented in
+# docs/cicd/deployment.md ("Absent → skipped with a warning (the job stays green)"). A key that IS
+# present but fails to push fails the job loudly.
+
+on:
+  workflow_call:
+    inputs:
+      app_identifier:
+        description: "iOS bundle identifier whose listing is being pushed (e.g. com.vpnhood.client.ios)."
+        type: string
+        required: true
+      tools_ref:
+        description: "vpnhood/VpnHood ref supplying the screenshot sync tool."
+        type: string
+        required: false
+        default: develop
+      skip_metadata:
+        description: "Skip the text push (screenshots only)."
+        type: boolean
+        required: false
+        default: false
+      skip_screenshots:
+        description: "Skip the screenshot sync (text only)."
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      published:
+        description: "true only when the push actually ran, so the caller knows whether to record state."
+        value: ${{ jobs.appstore.outputs.published }}
+
+jobs:
+  appstore:
+    runs-on: ubuntu-latest
+    # The old delete-everything path could spin on Apple's 500s for hours; nothing here should.
+    timeout-minutes: 30
+    outputs:
+      published: ${{ steps.done.outputs.published }}
+    env:
+      # Mapped to env so steps can test presence in `if:` (the `secrets` context isn't allowed there).
+      APPSTORE_CONNECT_API_KEY: ${{ secrets.APPSTORE_CONNECT_API_KEY }}
+      APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
+      APPSTORE_CONNECT_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+    steps:
+      - name: Skip if this fork has no App Store credentials
+        if: env.APPSTORE_CONNECT_API_KEY == ''
+        run: echo "::warning title=App Store listing skipped::APPSTORE_CONNECT_API_KEY is not set; the App Store listing was NOT updated. Add APPSTORE_CONNECT_API_KEY/_API_KEY_ID/_ISSUER_ID (see docs/cicd/deployment.md) to enable it."
+
+      # Bare checkout on purpose: github.repository is the store-asset repo that started the run.
+      - name: Checkout the store assets (caller repo)
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        uses: actions/checkout@v7
+
+      # The sync tool is in one folder of the main repo, and only that folder is checked out. It has
+      # no npm dependencies — Node built-ins only — so no install step is needed.
+      - name: Checkout the store tooling
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        uses: actions/checkout@v7
+        with:
+          repository: vpnhood/VpnHood
+          ref: ${{ inputs.tools_ref }}
+          path: .vh
+          sparse-checkout: tools/StoreListing
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # Apple locks the listing while a version is in review (or live with none open). That is a
+      # normal state between releases, not an error: warn, skip the push, report published=false so
+      # the gate re-publishes once a version opens again. Any exit other than 0/3 is a real failure.
+      - name: Is the listing editable?
+        id: editable
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        run: |
+          set +e
+          node .vh/tools/StoreListing/store-asc-screenshots.mjs --bundle-id "${{ inputs.app_identifier }}" --root "$GITHUB_WORKSPACE" --editable-check
+          rc=$?
+          set -e
+          if [ "$rc" = "0" ]; then
+            echo "editable=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" = "3" ]; then
+            echo "editable=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=App Store listing locked::No editable version (in review, or live with none open) — the App Store push was skipped. It will run on the next dispatch after a new version exists."
+          else
+            exit "$rc"
+          fi
+
+      - name: Set up Ruby
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true' && inputs.skip_metadata != true
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3", bundler-cache: false }
+
+      - name: Install Fastlane
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true' && inputs.skip_metadata != true
+        run: gem install fastlane --no-document
+
+      # Build the fastlane App Store Connect API-key JSON from the three secrets (never echoed).
+      - name: Write ASC API key
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true' && inputs.skip_metadata != true
+        run: |
+          mkdir -p asc
+          jq -n --arg kid "$APPSTORE_CONNECT_API_KEY_ID" --arg iss "$APPSTORE_CONNECT_ISSUER_ID" --arg key "$APPSTORE_CONNECT_API_KEY" \
+            '{key_id:$kid, issuer_id:$iss, key:$key, in_house:false}' > asc/api_key.json
+
+      - name: Push the listing text (Fastlane deliver)
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true' && inputs.skip_metadata != true
+        run: |
+          set -o pipefail
+          echo "🚀 Publishing the App Store listing text for ${{ inputs.app_identifier }}"
+          if fastlane ios upload_metadata \
+               app_identifier:"${{ inputs.app_identifier }}" \
+               skip_metadata:"false" \
+               skip_screenshots:"true" 2>&1 | tee fastlane.log; then
+            echo "✅ App Store listing text published"
+          else
+            # Surface fastlane's REAL error as an annotation at the top of the run instead of the bare
+            # "Process completed with exit code 1". fastlane prints failures as "[!] <message>" and
+            # deliver adds "Error: <detail>".
+            ERR=$(sed -E $'s/\x1b\\[[0-9;]*m//g' fastlane.log \
+                  | grep -E '^\[!\]|Error:' | tail -6 | sed 's/^\[!\] *//' \
+                  | tr '\n' ' ' | sed 's/  */ /g')
+            [ -z "$ERR" ] && ERR="fastlane deliver failed with no captured message — see the step log."
+            echo "::error title=App Store listing text push failed::${ERR}"
+            exit 1
+          fi
+
+      - name: Sync the listing screenshots (checksum diff)
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true' && inputs.skip_screenshots != true
+        run: node .vh/tools/StoreListing/store-asc-screenshots.mjs --bundle-id "${{ inputs.app_identifier }}" --root "$GITHUB_WORKSPACE"
+
+      # published=true only when the listing was actually writable: a locked listing must NOT be
+      # recorded, so the gate publishes the pending content once a new version opens.
+      - name: Report published
+        id: done
+        if: env.APPSTORE_CONNECT_API_KEY != '' && steps.editable.outputs.editable == 'true'
+        run: echo "published=true" >> "$GITHUB_OUTPUT"

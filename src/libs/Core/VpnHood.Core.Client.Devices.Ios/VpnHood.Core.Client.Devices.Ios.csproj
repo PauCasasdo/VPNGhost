@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>VpnHood client device provider for iOS and tvOS: the app's side, and what its Network Extension shares</Description>
+		<TargetFrameworks>$(VhAppleTargetFrameworks)</TargetFrameworks>
+		<SupportedOSPlatformVersion>15.0</SupportedOSPlatformVersion>
+		<SupportedOSPlatformVersion Condition="$(TargetFramework.Contains('-tvos'))">17.0</SupportedOSPlatformVersion>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Core.Client.Devices.Abstractions\VpnHood.Core.Client.Devices.Abstractions.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Quic.Ios\VpnHood.Net.Quic.Ios.csproj" />
+	</ItemGroup>
+</Project>

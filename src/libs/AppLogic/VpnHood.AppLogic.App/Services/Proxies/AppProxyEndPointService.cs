@@ -1,0 +1,316 @@
+﻿using Microsoft.Extensions.Logging;
+using VpnHood.AppLogic.Api.Proxies;
+using VpnHood.AppLogic.App.DtoConverters;
+using VpnHood.AppLogic.Api.Settings;
+using VpnHood.AppLogic.App.Settings;
+using VpnHood.Net.IpLocations;
+using VpnHood.Core.Proxies.Management.Abstractions;
+using VpnHood.Core.Proxies.Management.Abstractions.Options;
+using VpnHood.Core.Proxies.Management.Sqlite;
+using VpnHood.Net.Toolkit.Extensions;
+using VpnHood.Net.Toolkit.Generics;
+using VpnHood.Net.Toolkit.Logging;
+using VpnHood.Net.Toolkit.Utils;
+using CoreProxy = VpnHood.Core.Proxies.Management.Abstractions;
+// the store and the parser are the engine's; what this service hands out is the contract's
+using ProxyEndPoint = VpnHood.AppLogic.Api.Proxies.ProxyEndPoint;
+using ProxyEndPointStatus = VpnHood.AppLogic.Api.Proxies.ProxyEndPointStatus;
+
+namespace VpnHood.AppLogic.App.Services.Proxies;
+
+/// <summary>Provides the proxies the client connects through, and their settings.</summary>
+/// <param name="dbPath">The proxies' database, which the VPN service shares.</param>
+/// <param name="ipLocationProvider">What tells a proxy's country, or <see langword="null"/> for none.</param>
+/// <param name="settingsService">The app's settings.</param>
+/// <param name="endPointCopy">
+/// The copy of the person's proxies in the app's storage, where the platform may delete the database, or
+/// <see langword="null"/>.
+/// </param>
+internal class AppProxyEndPointService(
+    string dbPath,
+    IIpLocationProvider? ipLocationProvider,
+    AppSettingsService settingsService,
+    ProxyEndPointCopy? endPointCopy)
+{
+    // the shared endpoint db, opened once, when proxy data is first used
+    private readonly Lock _storeLock = new();
+    private Task<IProxyEndPointStore>? _storeTask;
+
+    // the open serves every caller, so no caller's cancel ends it: a limit of its own ends only a restore that hangs
+    private static readonly TimeSpan StoreOpenTimeout = TimeSpan.FromMinutes(2);
+    private readonly HostCountryResolver? _hostCountryResolver = ipLocationProvider != null ? new HostCountryResolver(ipLocationProvider) : null;
+    private bool _pendingResetStates;
+    private AppProxySettings ProxySettings => settingsService.UserSettings.ProxySettings;
+
+    // Manual: the person's list, whatever it holds, as the connect goes through it or not at all
+    internal bool IsProxyEndPointActive => ProxySettings.Mode is AppProxyMode.Manual;
+
+    internal async Task<ListResult<AppProxyEndPointInfo>> ListProxies(
+        string? search,
+        bool includeSucceeded,
+        bool includeFailed,
+        bool includeUnknown,
+        bool includeDisabled,
+        int? recordIndex,
+        int? recordCount,
+        CancellationToken cancellationToken)
+    {
+        // filtering, ordering and paging run inside the store; only the requested page is loaded
+        var store = await GetStore(cancellationToken).Vhc();
+        var result = await store.List(new ProxyEndPointStoreListParams {
+            Search = search,
+            IncludeSucceeded = includeSucceeded,
+            IncludeFailed = includeFailed,
+            IncludeUnknown = includeUnknown,
+            IncludeDisabled = includeDisabled,
+            RecordIndex = recordIndex ?? 0,
+            RecordCount = recordCount ?? int.MaxValue
+        }, cancellationToken).Vhc();
+
+        return new ListResult<AppProxyEndPointInfo> {
+            Items = result.Items.Select(ToAppInfo).ToArray(),
+            TotalCount = result.TotalCount
+        };
+    }
+
+    // the hosts of the person's proxies the VPN may go through: the enabled ones
+    internal async Task<IReadOnlyList<string>> GetEnabledHosts(CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        var records = await store.List(cancellationToken).Vhc();
+        return records
+            .Where(x => x.EndPoint.IsEnabled)
+            .Select(x => x.EndPoint.Host)
+            .ToArray();
+    }
+
+    internal async Task<AppProxyEndPointInfo> Get(string id, CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        var record = await store.Get(id, cancellationToken).Vhc() ??
+                     throw new KeyNotFoundException($"ProxyEndPoint not found. Id: {id}");
+        return ToAppInfo(record);
+    }
+
+    internal async Task<AppProxyEndPointInfo> Add(ProxyEndPoint proxyEndPoint, CancellationToken cancellationToken)
+    {
+        var endPoint = ProxyEndPointParser.Normalize(proxyEndPoint.ToEngine());
+
+        // adding an existing endpoint updates it and keeps its status
+        var store = await GetStore(cancellationToken).Vhc();
+        await store.Upsert([new ProxyEndPointRecord { EndPoint = endPoint }], keepExistingStatus: true,
+            keepExistingEnabled: false, cancellationToken).Vhc();
+        await UpdateCopy(store, [endPoint.Id], cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+
+        return await Get(endPoint.Id, cancellationToken).Vhc();
+    }
+
+    internal async Task<AppProxyEndPointInfo> Update(string id, ProxyEndPoint proxyEndPoint, CancellationToken cancellationToken)
+    {
+        var endPoint = ProxyEndPointParser.Normalize(proxyEndPoint.ToEngine());
+        var store = await GetStore(cancellationToken).Vhc();
+        var oldRecord = await store.Get(id, cancellationToken).Vhc() ??
+                        throw new KeyNotFoundException($"ProxyEndPoint not found. Id: {id}");
+
+        // keep the status even when the natural key (and so the id) changed
+        if (endPoint.Id != id)
+            await store.Delete([id], cancellationToken).Vhc();
+
+        await store.Upsert([
+            new ProxyEndPointRecord {
+                EndPoint = endPoint,
+                Status = oldRecord.Status,
+                CountryCode = oldRecord.CountryCode
+            }
+        ], keepExistingStatus: false, keepExistingEnabled: false, cancellationToken).Vhc();
+        await UpdateCopy(store, [endPoint.Id], cancellationToken).Vhc();
+
+        settingsService.Save(); // fire changes
+        return await Get(endPoint.Id, cancellationToken).Vhc();
+    }
+
+    internal async Task Delete(string proxyEndPointId, CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        await store.Delete([proxyEndPointId], cancellationToken).Vhc();
+        await UpdateCopy(store, [], cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+    }
+
+    internal async Task DeleteAll(DeleteAllOptions? options, CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        await store.DeleteAll(options ?? new DeleteAllOptions(), cancellationToken).Vhc();
+        await UpdateCopy(store, [], cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+    }
+
+    internal async Task DisableAllFailed(CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        await store.DisableAllFailed(cancellationToken).Vhc();
+        await UpdateCopy(store, [], cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+    }
+
+    // a list the person pasted: its proxies are the person's own
+    internal async Task Import(string content, CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        var newProxyEndPoints = await Merge(store, content, cancellationToken).Vhc();
+        await UpdateCopy(store, newProxyEndPoints.Select(x => x.Id).ToArray(), cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+    }
+
+    // the URL's list, which the URL gives again, so no copy keeps it
+    internal async Task ReloadUrl(CancellationToken cancellationToken)
+    {
+        // ReSharper disable once ShortLivedHttpClient
+        using var httpClient = new HttpClient();
+        var content = await httpClient.GetStringAsync(ProxySettings.AutoUpdateOptions.Url, cancellationToken).Vhc();
+        var store = await GetStore(cancellationToken).Vhc();
+        await Merge(store, content, cancellationToken).Vhc();
+        settingsService.Save(); // fire changes
+    }
+
+    // the endpoints in the content, merged into the shared store with the standard priority rules
+    private async Task<CoreProxy.ProxyEndPoint[]> Merge(IProxyEndPointStore store, string content,
+        CancellationToken cancellationToken)
+    {
+        var newProxyEndPoints = ProxyEndPointParser
+            .ExtractFromContent(content)
+            .Select(ProxyEndPointParser.FromUrl)
+            .ToArray();
+
+        var autoUpdateOptions = ProxySettings.AutoUpdateOptions;
+        await store.Merge(newProxyEndPoints, autoUpdateOptions.MaxItemCount, autoUpdateOptions.MaxPenalty,
+            autoUpdateOptions.RemoveDuplicateIps, cancellationToken).Vhc();
+        return newProxyEndPoints;
+    }
+
+    internal async Task ResetStates(CancellationToken cancellationToken)
+    {
+        var store = await GetStore(cancellationToken).Vhc();
+        await store.ResetStatuses(cancellationToken).Vhc();
+
+        // make the next GetProxyOptions tell a live core to discard its in-memory statuses
+        // instead of flushing them back over the reset
+        _pendingResetStates = true;
+        settingsService.Save(); // fire changes
+    }
+
+    // ReSharper disable once UnusedMember.Local
+    private async Task UpdateCountryCode(IEnumerable<AppProxyEndPointInfo> proxyEndPointInfos,
+        CancellationToken cancellationToken)
+    {
+        if (_hostCountryResolver is null)
+            return;
+
+        // resolve all host with domain name
+        proxyEndPointInfos = proxyEndPointInfos.Where(x => x.CountryCode is null).ToArray();
+        var hostCountries = await _hostCountryResolver
+            .GetHostCountries(proxyEndPointInfos.Select(x => x.EndPoint.Host), cancellationToken).Vhc();
+
+        var store = await GetStore(cancellationToken).Vhc();
+        foreach (var proxyEndPointInfo in proxyEndPointInfos) {
+            var countryCode = hostCountries.GetValueOrDefault(proxyEndPointInfo.EndPoint.Host);
+            if (countryCode != null)
+                await store.SetCountryCode(proxyEndPointInfo.EndPoint.Id, countryCode, cancellationToken).Vhc();
+        }
+    }
+
+    internal async Task<ProxyOptions> GetProxyOptions(CancellationToken cancellationToken)
+    {
+        var resetStates = _pendingResetStates;
+        _pendingResetStates = false;
+
+        // The person's list whatever it holds: an empty one waits in the core for its first download from the URL, or
+        // fails with no proxy reached, and never goes straight to the server once the person's proxies are on
+        var mode = ProxySettings.Mode is AppProxyMode.Manual ? ProxyMode.Managed : ProxyMode.None;
+
+        // the store opened before the core reads it: its open brings back the proxies the person added where the
+        // platform emptied it, as tvOS does while the app is closed
+        if (mode is ProxyMode.Managed)
+            await GetStore(cancellationToken).Vhc();
+
+        return new ProxyOptions {
+            Mode = mode,
+            ResetStates = resetStates,
+            AutoUpdateOptions = ProxySettings.AutoUpdateOptions.ToEngine()
+        };
+    }
+
+    private Task<IProxyEndPointStore> GetStore(CancellationToken cancellationToken)
+    {
+        Task<IProxyEndPointStore> storeTask;
+        lock (_storeLock) {
+            // a failed open is not kept: the next caller opens again, once the other process's lock is gone
+            if (_storeTask is { IsFaulted: true } or { IsCanceled: true })
+                _storeTask = null;
+
+            storeTask = _storeTask ??= OpenStore();
+        }
+
+        return storeTask.WaitAsync(cancellationToken);
+    }
+
+    // one open for every caller, so no caller's token ends it, but its own limit (StoreOpenTimeout)
+    private async Task<IProxyEndPointStore> OpenStore()
+    {
+        var store = new ProxyEndPointStore(dbPath);
+        try {
+            if (endPointCopy != null) {
+                using var timeoutCts = new CancellationTokenSource(StoreOpenTimeout);
+                await RestoreCopy(store, endPointCopy, timeoutCts.Token).Vhc();
+            }
+
+            return store;
+        }
+        catch {
+            store.Dispose();
+            throw;
+        }
+    }
+
+    // An empty db beside a copy is one the platform deleted while the app was closed: the proxies the
+    // person added come back, their states to be learned again; a URL's come back with the URL.
+    private static async Task RestoreCopy(IProxyEndPointStore store, ProxyEndPointCopy endPointCopy,
+        CancellationToken cancellationToken)
+    {
+        if (await store.Count(cancellationToken).Vhc() > 0)
+            return;
+
+        var endPoints = endPointCopy.Load();
+        if (endPoints.Count == 0)
+            return;
+
+        await store.Upsert(endPoints.Select(x => new ProxyEndPointRecord { EndPoint = x }).ToArray(),
+            keepExistingStatus: true, keepExistingEnabled: false, cancellationToken).Vhc();
+        VhLogger.Instance.LogInformation(
+            "The proxies' database was empty. Restored the {Count} proxies the person added from their copy.",
+            endPoints.Count);
+    }
+
+    // After a change the person made: the copy keeps the proxies the person added - those just added among
+    // them - that the db still has, as the db has them.
+    private async Task UpdateCopy(IProxyEndPointStore store, IReadOnlyList<string> addedIds,
+        CancellationToken cancellationToken)
+    {
+        if (endPointCopy is null)
+            return;
+
+        var ids = endPointCopy.Load().Select(x => x.Id).Concat(addedIds).ToHashSet();
+        var records = await store.List(cancellationToken).Vhc();
+        endPointCopy.Save(records.Select(x => x.EndPoint).Where(x => ids.Contains(x.Id)).ToArray());
+    }
+
+    private static AppProxyEndPointInfo ToAppInfo(ProxyEndPointRecord record)
+    {
+        return new AppProxyEndPointInfo {
+            EndPoint = record.EndPoint.ToAppDto(),
+            Status = record.Status.ToAppDto(),
+            CountryCode = record.CountryCode
+        };
+    }
+}

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>The tunnel between a VpnHood client and server, which both share: its requests, channels and streams, and the forwarding of a session's packets.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="VpnHood.Test" />
+		<InternalsVisibleTo Include="VpnHood.Test.KestrelParity" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Core.Common\VpnHood.Core.Common.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.Packets\VpnHood.Net.Packets.csproj" />
+		<ProjectReference Include="..\..\Net\VpnHood.Net.PacketTransports\VpnHood.Net.PacketTransports.csproj" />
+	</ItemGroup>
+
+</Project>

@@ -1,0 +1,57 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<IsPackable>false</IsPackable>	<!-- application, not a NuGet package -->
+		<Description>VpnHood Android Client App</Description>
+		<TargetFramework>net11.0-android37.0</TargetFramework>
+		<OutputType>Exe</OutputType>
+		<SupportedOSPlatformVersion>24.0</SupportedOSPlatformVersion>
+		<DebugSymbols>True</DebugSymbols>
+	</PropertyGroup>
+
+
+	<PropertyGroup Condition="'$(Configuration)'=='Debug'">
+		<RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)'=='Release'">
+		<!--android-arm is required for some android TVs-->
+		<UseCurrentRuntimeIdentifier>false</UseCurrentRuntimeIdentifier>
+		<RuntimeIdentifier>android-arm64</RuntimeIdentifier>
+		<RuntimeIdentifiers>android-arm64;android-x64;android-arm</RuntimeIdentifiers>
+		<PublishTrimmed>True</PublishTrimmed>
+		<!-- Play's DEX-optimization requirement (from February 2027): over 10 MB of DEX needs at least 25%
+		     optimization, obfuscation and shrinking. Without R8 this app has 9.6 MB and scores none. -->
+		<AndroidLinkTool>r8</AndroidLinkTool>
+	</PropertyGroup>
+
+
+	<PropertyGroup>
+		<DebugSymbols>True</DebugSymbols>
+	</PropertyGroup>
+	
+	<PropertyGroup>
+		<BaseIntermediateOutputPath />
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\..\libs\AppLogic\VpnHood.AppLogic.App.Android\VpnHood.AppLogic.App.Android.csproj" />
+		<!-- the VPN service, which the APK carries beside the app -->
+		<ProjectReference Include="..\..\..\libs\Core\VpnHood.Core.Client.VpnServices.Host.Android\VpnHood.Core.Client.VpnServices.Host.Android.csproj" />
+		<!-- The UI this head runs, which MainActivity is the activity of. -->
+		<ProjectReference Include="..\..\..\libs\AppHosting\VpnHood.AppHosting.Avalonia.Android\VpnHood.AppHosting.Avalonia.Android.csproj" />
+		<!-- The UI itself: the pages, the controls, the themes. -->
+		<ProjectReference Include="..\..\..\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\VpnHood.AppUi.Avalonia.Classic.csproj" />
+		<ProjectReference Include="..\..\..\libs\AppLogic\VpnHood.AppLogic.Stores.GooglePlay\VpnHood.AppLogic.Stores.GooglePlay.csproj" />
+		<ProjectReference Include="..\Client\VpnHood.App.Client.csproj" />
+	</ItemGroup>
+
+	<!--Fix SDK Built Error 1/17/2026-->
+
+	<!-- The assets folder - the images, flags, fonts, documents and words every UI draws from - placed the way
+	     this platform reads files: the same targets a package reference of VpnHood.AppUi.Assets.Classic imports. -->
+	<Import Project="..\..\..\libs\AppUi\VpnHood.AppUi.Assets.Classic\buildTransitive\VpnHood.AppUi.Assets.Classic.targets" />
+	<!-- The page the web host serves - the Avalonia UI's browser build - placed the same way: the same
+	     targets a package reference of VpnHood.AppUi.Avalonia.Classic imports; the head
+	     reads it at "assets/web-root.zip". -->
+	<Import Project="..\..\..\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\buildTransitive\VpnHood.AppUi.Avalonia.Classic.targets" />
+</Project>

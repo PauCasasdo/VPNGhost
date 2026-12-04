@@ -1,0 +1,35 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<IsPackable>false</IsPackable>	<!-- a developer's tool, never shipped -->
+		<Description>A developer's tool: runs the VpnHood Avalonia UI on a PC, from a TV's size down to a phone's</Description>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net11.0</TargetFramework>
+		<AssemblyName>VpnHoodAvaloniaDev</AssemblyName>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Avalonia.Desktop" Version="12.2.0" />
+		<!-- The IP-location database a product ships, placed beside the app the way its heads get it. -->
+		<PackageReference Include="VpnHood.Net.IpLocations.Assets.Ip2LocationLite" Version="9.0.872" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- The window a desktop head shows the UI in, which is also the app's UI context. -->
+		<ProjectReference Include="..\..\src\libs\AppHosting\VpnHood.AppHosting.Avalonia.Desktop\VpnHood.AppHosting.Avalonia.Desktop.csproj" />
+		<!-- The UI itself: the pages, the controls, the themes. -->
+		<ProjectReference Include="..\..\src\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\VpnHood.AppUi.Avalonia.Classic.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Client.VpnServices.Host.WindowsTun\VpnHood.Core.Client.VpnServices.Host.WindowsTun.csproj" />
+		<!-- The app itself and its web host: a real VpnHoodApp runs here, and a phone pairs with it. -->
+		<ProjectReference Include="..\..\src\libs\AppLogic\VpnHood.AppLogic.App\VpnHood.AppLogic.App.csproj" />
+		<ProjectReference Include="..\..\src\libs\AppLogic\VpnHood.AppLogic.Api.WebHost\VpnHood.AppLogic.Api.WebHost.csproj" />
+		<!-- Connect's premium tier, for a run that sells as Connect's store builds do (- -store). -->
+		<ProjectReference Include="..\..\src\apps\Connect\Connect\VpnHood.App.Connect.csproj" />
+	</ItemGroup>
+	<!-- The assets folder - the images, flags, fonts, documents and words every UI draws from - placed the way
+	     this platform reads files: the same targets a package reference of VpnHood.AppUi.Assets.Classic imports. -->
+	<Import Project="..\..\src\libs\AppUi\VpnHood.AppUi.Assets.Classic\buildTransitive\VpnHood.AppUi.Assets.Classic.targets" />
+	<!-- The page the web host serves - the Avalonia UI's browser build - placed the same way: the same
+	     targets a package reference of VpnHood.AppUi.Avalonia.Classic imports; the head
+	     reads it at "assets/web-root.zip". -->
+	<Import Project="..\..\src\libs\AppUi\VpnHood.AppUi.Avalonia.Classic\buildTransitive\VpnHood.AppUi.Avalonia.Classic.targets" />
+</Project>

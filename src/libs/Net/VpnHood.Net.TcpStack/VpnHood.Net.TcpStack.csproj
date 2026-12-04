@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<Description>A lightweight user-space TCP stack: it terminates the TCP connections carried in raw IP packets, from a TUN or WinDivert adapter, and gives you each one as a Stream.</Description>
+		<TargetFramework>net11.0</TargetFramework>
+		<!-- the whole public API is documented: a missing or broken doc comment fails the build -->
+		<VhApiDocsComplete>true</VhApiDocsComplete>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<InternalsVisibleTo Include="VpnHood.Net.TcpStack.Test" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\VpnHood.Net.TcpStack.Abstractions\VpnHood.Net.TcpStack.Abstractions.csproj" />
+		<ProjectReference Include="..\VpnHood.Net.Toolkit\VpnHood.Net.Toolkit.csproj" />
+	</ItemGroup>
+
+</Project>

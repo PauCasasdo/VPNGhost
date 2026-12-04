@@ -1,0 +1,200 @@
+name: Publish Listing (all stores)
+
+# Publishes an app's STORE LISTING — the localized texts and screenshots — to every store it ships
+# on. No binaries: those travel through publish_app.yml, and the two are siblings rather than one
+# nested in the other (nesting reusable workflows is capped at four levels, and a listing is not a
+# sub-step of building a binary).
+#
+# Called by a thin stub in each store-asset repo, so it runs in THAT repo's context: a bare checkout
+# in the modules lands on the calling repo's fastlane/ tree, and the token that records the published
+# state belongs to the calling repo. That is what keeps this PAT-free — the shared logic lives here,
+# but it only ever writes to whoever called it.
+#
+#   this workflow ── gate ──> _publish_listing_appstore.yml   (fastlane deliver)
+#                     │  └──> _publish_listing_play.yml       (fastlane supply)
+#                     │  └──> Microsoft Store, once a tool is chosen (fastlane has no support)
+#                     └────── record: commits the published fingerprints back to the caller
+#
+# The gate exists because fastlane never compares against the live listing — supply and deliver
+# upload whatever is on disk every run, and our iOS lane overwrites screenshots, so an unconditional
+# publish re-uploads every screenshot in every locale even when nothing changed. store-publish-state
+# fingerprints what each store would receive and compares it with what was last published.
+#
+# Secrets: the caller passes `secrets: inherit`. Each module treats ITS OWN credential as optional —
+# absent means that store is skipped with a warning and the job stays green, so a fork that ships on
+# only one store still gets a green run (see docs/cicd/deployment.md).
+
+on:
+  workflow_call:
+    inputs:
+      app_identifier:
+        description: "iOS bundle identifier of the app whose listing is being published."
+        type: string
+        required: true
+      tools_ref:
+        description: "vpnhood/VpnHood ref supplying the store tooling."
+        type: string
+        required: false
+        default: develop
+      force:
+        description: "Publish even when a store's listing is byte-identical to the last published one."
+        type: boolean
+        required: false
+        default: false
+      skip_metadata:
+        description: "App Store only: push screenshots without text (FIRST-version two-pass workaround)."
+        type: boolean
+        required: false
+        default: false
+      skip_screenshots:
+        description: "App Store only: push text without screenshots (FIRST-version two-pass workaround)."
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      appstore: ${{ steps.decide.outputs.appstore }}
+      play: ${{ steps.decide.outputs.play }}
+    env:
+      # For the whatsNew probe below; mapped to env so steps can test presence in `if:`.
+      APPSTORE_CONNECT_API_KEY: ${{ secrets.APPSTORE_CONNECT_API_KEY }}
+      APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
+      APPSTORE_CONNECT_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+    steps:
+      - name: Checkout the store assets (caller repo)
+        uses: actions/checkout@v7
+
+      # The store tooling is one folder of the main repo, and only that folder is checked out.
+      # store-publish-state uses only Node built-ins, so there is nothing to install.
+      - name: Checkout the store tooling
+        uses: actions/checkout@v7
+        with:
+          repository: vpnhood/VpnHood
+          ref: ${{ inputs.tools_ref }}
+          path: .vh
+          sparse-checkout: tools/StoreListing
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Compare against the last published listing
+        id: state
+        run: node .vh/tools/StoreListing/store-publish-state.mjs --root "$GITHUB_WORKSPACE"
+
+      # Apple never carries "What's New" over to a newly created version — the field starts empty
+      # and is required per localization — while the fingerprint above compares only repo content.
+      # So an unchanged listing plus a fresh version would be skipped here and the empty field would
+      # later block the submission. Ask the live listing: needing a fill counts as a change. Runs
+      # only when the fingerprint alone would skip; no ASC credentials (a Play-only fork) or a
+      # locked listing means there is nothing to fill.
+      - name: Does the editable App Store version still need its release notes?
+        id: whatsnew
+        if: steps.state.outputs.ios_changed != 'true' && inputs.force != true && inputs.skip_metadata != true && inputs.skip_screenshots != true && env.APPSTORE_CONNECT_API_KEY != ''
+        run: |
+          set +e
+          node .vh/tools/StoreListing/store-asc-screenshots.mjs --bundle-id "${{ inputs.app_identifier }}" --root "$GITHUB_WORKSPACE" --whatsnew-check
+          rc=$?
+          set -e
+          if [ "$rc" = "4" ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "::notice title=App Store release notes backfill::The editable version's \"What's New\" is empty; the otherwise-unchanged listing text will be pushed to fill it."
+          elif [ "$rc" = "0" ] || [ "$rc" = "3" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$rc"
+          fi
+
+      # One decision per store, so the module conditions stay readable. A partial App Store pass
+      # states its own intent and therefore bypasses the gate.
+      - name: Decide which stores to publish
+        id: decide
+        run: |
+          if [ "${{ steps.state.outputs.ios_changed }}" = "true" ] || [ "${{ inputs.force }}" = "true" ] \
+             || [ "${{ inputs.skip_metadata }}" = "true" ] || [ "${{ inputs.skip_screenshots }}" = "true" ] \
+             || [ "${{ steps.whatsnew.outputs.needed }}" = "true" ]; then
+            echo "appstore=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "appstore=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=App Store listing unchanged::Identical to the last published listing; nothing was sent. Re-run with force=true to push anyway."
+          fi
+          if [ "${{ steps.state.outputs.android_changed }}" = "true" ] || [ "${{ inputs.force }}" = "true" ]; then
+            echo "play=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "play=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Google Play listing unchanged::Identical to the last published listing; nothing was sent. Re-run with force=true to push anyway."
+          fi
+
+  appstore:
+    needs: [gate]
+    if: needs.gate.outputs.appstore == 'true'
+    uses: ./.github/workflows/_publish_listing_appstore.yml
+    with:
+      app_identifier: ${{ inputs.app_identifier }}
+      tools_ref: ${{ inputs.tools_ref }}
+      skip_metadata: ${{ inputs.skip_metadata }}
+      skip_screenshots: ${{ inputs.skip_screenshots }}
+    secrets: inherit
+
+  play:
+    needs: [gate]
+    if: needs.gate.outputs.play == 'true'
+    uses: ./.github/workflows/_publish_listing_play.yml
+    secrets: inherit
+
+  # Records ONLY what actually went out. A module that skipped for want of credentials reports
+  # published=false, so a fork without a given store never records a publish it did not make — which
+  # would otherwise make the gate skip that store forever once the credentials arrived.
+  record:
+    needs: [gate, appstore, play]
+    if: always() && (needs.appstore.outputs.published == 'true' || needs.play.outputs.published == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # writes the fingerprints back into the CALLER repo, with the caller's token
+    steps:
+      - name: Checkout the store assets (caller repo)
+        uses: actions/checkout@v7
+
+      - name: Checkout the store tooling
+        uses: actions/checkout@v7
+        with:
+          repository: vpnhood/VpnHood
+          ref: ${{ inputs.tools_ref }}
+          path: .vh
+          sparse-checkout: tools/StoreListing
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # A partial App Store pass sends half the listing, so recording it would make the gate skip the
+      # other half as "already published". Only a complete push may be recorded.
+      - name: Record the App Store listing
+        if: needs.appstore.outputs.published == 'true' && !inputs.skip_metadata && !inputs.skip_screenshots
+        run: node .vh/tools/StoreListing/store-publish-state.mjs --root "$GITHUB_WORKSPACE" --update ios
+
+      - name: Record the Google Play listing
+        if: needs.play.outputs.published == 'true'
+        run: node .vh/tools/StoreListing/store-publish-state.mjs --root "$GITHUB_WORKSPACE" --update android
+
+      - name: Commit the published fingerprints
+        run: |
+          # Stage FIRST, then compare the index: on the very first publish the file is untracked, and
+          # `git diff` ignores untracked files — it would report "no changes" and the publish would
+          # never be recorded, leaving the gate to re-push the same listing on every run.
+          git add fastlane/publish-state.json
+          if git diff --cached --quiet -- fastlane/publish-state.json; then
+            echo "publish-state.json already current — nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: record published store listing"
+          git push

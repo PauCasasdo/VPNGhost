@@ -1,0 +1,206 @@
+name: _build_app_android (reusable)
+
+# Builds the Android packages (Google AAB / Web APK / Web arm64 APK, one matrix leg each, and the
+# Galaxy Store APK in the Google leg) for client/connect from the vpnhood/VpnHood monorepo (checked out
+# into code/). Called by publish_app.yml.
+# Uploads one `<app>-android-<id>` artifact per leg. Signing keystores + Connect access keys arrive via
+# `secrets: inherit`; a missing keystore falls back to an ephemeral (non-Play-grade) key.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: "client | connect"
+        type: string
+        required: true
+      code_ref:
+        type: string
+        required: false
+        default: ""
+
+env:
+  CODE_REPO: vpnhood/VpnHood
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: google-aab
+            label: Google AAB
+            subdir: Android.Google
+            script: _publish.ps1
+            outdir: android-google
+          - id: web-apk
+            label: Web APK
+            subdir: Android.Web
+            script: _publish.ps1
+            outdir: android-web
+          - id: web-arm64
+            label: Web arm64 APK
+            subdir: Android.Web
+            script: _publish-arm64.ps1
+            outdir: android-web-arm64
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      PKG: ${{ inputs.app == 'connect' && 'VpnHoodConnect' || 'VpnHoodClient' }}
+      PREFIX: ${{ inputs.app == 'connect' && 'Connect' || 'Client' }}
+      # The release repo drives every generated install/update URL (Resolve-PublishRepo otherwise falls
+      # back to GITHUB_REPOSITORY, i.e. the CALLER). When the publishing repo is not the release repo —
+      # the client publishes from Vpnhood.App.Client but releases into vpnhood/VpnHood — the BUILDS must
+      # honour the same override the release job uses, or the shipped JSON points at a repo with no
+      # releases and in-app update breaks with nothing going red.
+      VH_PUBLISH_REPO: ${{ inputs.app != 'connect' && (vars.VH_PUBLISH_REPO || github.repository) || '' }}
+      VH_CONNECT_PUBLISH_REPO: ${{ inputs.app == 'connect' && (vars.VH_CONNECT_PUBLISH_REPO || vars.VH_PUBLISH_REPO || github.repository) || '' }}
+      # Standardized secret names map to the app-specific env names android-signing.json expects
+      # (CLIENT_* for client, CONNECT_* for connect). Only the active app's vars are populated.
+      ANDROID_KEYSTORE_CLIENT_GOOGLE_BASE64: ${{ inputs.app == 'client' && secrets.ANDROID_KEYSTORE_GOOGLE_BASE64 || '' }}
+      ANDROID_KEYSTORE_CLIENT_GOOGLE_PASSWORD: ${{ inputs.app == 'client' && secrets.ANDROID_KEYSTORE_GOOGLE_PASSWORD || '' }}
+      ANDROID_KEYSTORE_CLIENT_WEB_BASE64: ${{ inputs.app == 'client' && secrets.ANDROID_KEYSTORE_WEB_BASE64 || '' }}
+      ANDROID_KEYSTORE_CLIENT_WEB_PASSWORD: ${{ inputs.app == 'client' && secrets.ANDROID_KEYSTORE_WEB_PASSWORD || '' }}
+      ANDROID_KEYSTORE_CONNECT_GOOGLE_BASE64: ${{ inputs.app == 'connect' && secrets.ANDROID_KEYSTORE_GOOGLE_BASE64 || '' }}
+      ANDROID_KEYSTORE_CONNECT_GOOGLE_PASSWORD: ${{ inputs.app == 'connect' && secrets.ANDROID_KEYSTORE_GOOGLE_PASSWORD || '' }}
+      ANDROID_KEYSTORE_CONNECT_WEB_BASE64: ${{ inputs.app == 'connect' && secrets.ANDROID_KEYSTORE_WEB_BASE64 || '' }}
+      ANDROID_KEYSTORE_CONNECT_WEB_PASSWORD: ${{ inputs.app == 'connect' && secrets.ANDROID_KEYSTORE_WEB_PASSWORD || '' }}
+      # Connect embeds a default server access key per entitlement: the Google build and the Galaxy
+      # Store APK are the ad-supported ones ('ad' key); the web APKs are ad-free ('premium' key, shared
+      # with iOS, Windows and Linux). Empty/unused for the client.
+      ACCESS_KEY_AD: ${{ secrets.ACCESS_KEY_AD }}
+      ACCESS_KEY_PREMIUM: ${{ secrets.ACCESS_KEY_PREMIUM }}
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      # The look's package (VpnHood.AppUi.Assets.Classic) is a submodule whose targets every head
+      # imports; fastlane/, the other submodule, stays out.
+      - name: Check out the asset submodule
+        run: git -C code submodule update --init --depth 1 src/libs/AppUi/VpnHood.AppUi.Assets.Classic
+      # Connect's Google head packs its internal ad's film from the brand repo (the caller), beside
+      # code/ as $(VhDir)/Vpnhood.App.Connect/promotions; without it the head shows the still page.
+      - name: Check out the promotions (connect)
+        if: inputs.app == 'connect' && matrix.id == 'google-aab'
+        uses: actions/checkout@v7
+        with: { path: Vpnhood.App.Connect, sparse-checkout: promotions }
+      # The SDK global.json names, by its version: setup-dotnet reads that file's rollForward
+      # latestMajor as the LTS channel and installs .NET 10 instead.
+      - name: Read the SDK version global.json names
+        id: sdk
+        shell: pwsh
+        run: '"version=$((Get-Content code/global.json -Raw | ConvertFrom-Json).sdk.version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-dotnet@v6
+        with: { dotnet-version: "${{ steps.sdk.outputs.version }}" }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "17" }
+      - name: Resolve module dir
+        shell: pwsh
+        run: |
+          $v = Get-Content "$env:GITHUB_WORKSPACE/code/pub/PubVersion.json" | ConvertFrom-Json
+          $tag = "v$($v.Version)" + ($(if ($v.Prerelease) { "-prerelease" } else { "" }))
+          "MODULE_DIR=code/pub/bin/$tag/$env:PKG" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Install .NET Android workload
+        shell: pwsh
+        run: dotnet workload install android
+      # Asks for the newest cmdline-tools the installer's own list has: the workload's default is past
+      # that list, which warns, and the build does not use them.
+      - name: Provision Android SDK
+        shell: pwsh
+        run: |
+          dotnet build "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.Android.Web/VpnHood.App.$env:PREFIX.Android.Web.csproj" `
+            -t:InstallAndroidDependencies -p:AcceptAndroidSDKLicenses=True -p:AndroidSdkPath="$env:ANDROID_HOME" `
+            -p:AndroidCommandLineToolsVersion=19.0
+      - name: Credentials + Android signing config
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/pub/lib/Initialize-CiAndroidSigning.ps1"
+      # When a secret is absent nothing is written and the strict guard in the publish script
+      # (Assert-DefaultAccessKey) FAILS the build — a Connect app with no default server opens on an
+      # empty server list, so this must never pass silently.
+      - name: Write default access keys (connect)
+        if: inputs.app == 'connect'
+        shell: pwsh
+        run: |
+          $u = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $u -Force | Out-Null
+          if (-not [string]::IsNullOrWhiteSpace($env:ACCESS_KEY_AD)) {
+            $env:ACCESS_KEY_AD | Out-File (Join-Path $u "access_key_ad.txt") -Encoding ascii -Force -NoNewline
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:ACCESS_KEY_PREMIUM)) {
+            $env:ACCESS_KEY_PREMIUM | Out-File (Join-Path $u "access_key_premium.txt") -Encoding ascii -Force -NoNewline
+          }
+      - name: Write publish.json
+        if: vars.PUBLISH != ''
+        shell: pwsh
+        env: { PUBLISH: "${{ vars.PUBLISH }}" }
+        run: |
+          $u = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $u -Force | Out-Null
+          $env:PUBLISH | Out-File (Join-Path $u "publish.json") -Encoding utf8 -Force
+      - name: Write appsettings
+        shell: pwsh
+        env:
+          APPSETTINGS: "${{ vars.APPSETTINGS }}"
+          PUBLISH: "${{ vars.PUBLISH }}"
+        run: |
+          # publish.json (present when the PUBLISH var is set) turns on strict mode, which REQUIRES the
+          # shared appsettings — a missing secret must fail the Android build loudly. Without it (a fork
+          # with no PUBLISH var) the build is non-strict, so warn and continue.
+          if ([string]::IsNullOrWhiteSpace($env:APPSETTINGS)) {
+            if (-not [string]::IsNullOrWhiteSpace($env:PUBLISH)) {
+              throw "APPSETTINGS variable is not set, but a strict Android publish (publish.json present) requires .user/$env:PKG/appsettings.json."
+            }
+            Write-Host "::warning::APPSETTINGS not set and no publish.json; building Android non-strict (debug application id)."
+            return
+          }
+          $u = Join-Path $env:GITHUB_WORKSPACE ".user/$env:PKG"
+          New-Item -ItemType Directory -Path $u -Force | Out-Null
+          $env:APPSETTINGS | Out-File (Join-Path $u "appsettings.json") -Encoding utf8 -Force
+      - name: Place the browser page (built once by publish_app's build-browser job)
+        uses: actions/download-artifact@v8
+        with:
+          name: browser-page
+          path: code/src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic/buildTransitive
+      - name: Build Android (${{ matrix.label }})
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.${{ matrix.subdir }}/${{ matrix.script }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.app }}-android-${{ matrix.id }}
+          if-no-files-found: error
+          retention-days: 1
+          path: ${{ env.MODULE_DIR }}/${{ matrix.outdir }}/**
+      # The Galaxy Store APK, in the Play leg: it is signed with the Play build's key, which this runner
+      # already holds, under the head's id (Play's for CLIENT, its own for CONNECT); CONNECT's embeds the
+      # ad key, which every leg writes.
+      - name: Build Android (Galaxy Store APK)
+        if: matrix.id == 'google-aab'
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.Android.Samsung/_publish.ps1"
+      # It goes up to Galaxy Store by hand, from this artifact, and on no release: it keeps the repository's
+      # own retention, publish_app's clean-up leaves it, and so a re-run finds it and replaces it.
+      - uses: actions/upload-artifact@v7
+        if: matrix.id == 'google-aab'
+        with:
+          name: ${{ inputs.app }}-android-samsung-apk
+          if-no-files-found: error
+          overwrite: true
+          path: ${{ env.MODULE_DIR }}/android-samsung/**
+      # CLIENT's website APK with no updater, for IzzyOnDroid (issue 803), in the web arm64 leg: it is the
+      # same head with the same key, this leg is the shortest, and only CLIENT has it, which a leg of its
+      # own in the shared matrix could not say.
+      - name: Build Android (F-Droid arm64 APK, no updater)
+        if: matrix.id == 'web-arm64' && inputs.app == 'client'
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/code/src/apps/$env:PREFIX/$env:PREFIX.Android.Web/_publish-fdroid-arm64.ps1"
+      - uses: actions/upload-artifact@v7
+        if: matrix.id == 'web-arm64' && inputs.app == 'client'
+        with:
+          name: ${{ inputs.app }}-android-fdroid-arm64
+          if-no-files-found: error
+          retention-days: 1
+          path: ${{ env.MODULE_DIR }}/android-fdroid-arm64/**

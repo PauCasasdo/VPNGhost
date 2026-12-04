@@ -1,0 +1,90 @@
+﻿using VpnHood.AppLogic.Api.Premium;
+using VpnHood.AppLogic.Api.WebHost;
+using VpnHood.AppLogic.App;
+using VpnHood.Core.Client.Abstractions;
+using VpnHood.Core.Client.VpnServices.Abstractions.Tracking;
+using VpnHood.Net.Toolkit.Assets;
+
+namespace VpnHood.App.Connect;
+
+// What every head of VpnHood Connect says the same way: the product's own word in the UI - its
+// logo, consent summary and look - its settings (ConnectAppConfigs), the web host's port,
+// the premium tier it sells, and the three files the asset packages place with every head, named
+// from the packaged files the platform hands over (AppOptionsContext.PackagedAssetProvider). A head
+// adds its channel's lines on top - its updater, its store's billing, sign-in and review, what its
+// store permits a buyer - and the platform fills its own defaults after it. An asset this does not
+// name is off: nothing fills one in later.
+public static class ConnectAppOptions
+{
+    // One built-in key and no way to add another, so there is no profile to name. A constant, since
+    // the desktop commands need it before any app exists (DesktopInitParams).
+    public const bool IsAddAccessKeySupported = false;
+
+    // The private DNS providers that do not count as an ad blocker in the heads that show ads (Play's and
+    // Galaxy Store's): any other one a person turns on is treated as one (AppAdOptions.RejectAdBlocker).
+    public static string[] AllowedPrivateDnsProviders { get; } = [
+        "one.one.one.one",
+        "family.cloudflare-dns.com",
+        "adult-filter-dns.cleanbrowsing.org",
+        "family-filter-dns.cleanbrowsing.org",
+        "family.dot.dns.yandex.net",
+        "dns.google",
+        "dns.quad9.net",
+        "common.dot.dns.yandex.net",
+        "unfiltered.adguard-dns.com",
+        "dot.sb",
+        "dns.sb",
+        "anycast.uncensoreddns.org",
+        "unicast.uncensoreddns.org",
+        "dot.libredns.gr"
+    ];
+
+    public static AppOptions Create(AppOptionsContext context, ConnectAppConfigs appConfigs)
+    {
+        var packagedAssetProvider = context.PackagedAssetProvider;
+        // the built-in key, from the build's secret; a Debug build without one starts with the
+        // engine's sample
+        var defaultAccessKey = appConfigs.DefaultAccessKey ??
+                               // ReSharper disable once HeuristicUnreachableCode
+                               (AppConstants.IsDebugMode ? ClientOptions.TestAccessKey : null);
+        return new AppOptions(context, AppConstants.IsDebugMode) {
+            AppIdBase = AppConstants.AppIdBase,
+            PackageTitle = AppConstants.PackageTitle,
+            CompanyName = AppConstants.CompanyName,
+            LogoAssetPath = "images/logo-connect.png",
+            PrivacyConsentAssetName = "privacy-consent-connect",
+            Links = appConfigs.Links,
+            ShowPoweredBy = appConfigs.ShowPoweredBy,
+            CustomData = appConfigs.CustomData,
+            UiTheme = appConfigs.UiTheme,
+            // an empty key would not parse
+            AccessKeys = string.IsNullOrEmpty(defaultAccessKey) ? [] : [defaultAccessKey],
+            IsAddAccessKeySupported = IsAddAccessKeySupported,
+            AllowRecommendUserReviewByServer = true,
+            Premium = CreatePremium(allowImportAccessCode: false, isPurchaseUrlSupported: false),
+            TrackerFactories = [new Ga4TrackerFactory { MeasurementId = appConfigs.Ga4MeasurementId }],
+            RemoteSettingsUrl = appConfigs.RemoteSettingsUrl,
+            AllowEndPointTracker = appConfigs.AllowEndPointTracker,
+            AllowEndPointStrategy = appConfigs.AllowEndPointStrategy,
+            WebHostPort = appConfigs.WebHostPort,
+            IpLocationZipAsset = new Asset(packagedAssetProvider, "iplocations/IpLocations.zip"),
+            UiZipAssets = [new Asset(packagedAssetProvider, "assets/ui.zip")],
+            // the page a paired phone opens: this same UI, as its browser build
+            WebRootZipAsset = new Asset(packagedAssetProvider, "assets/web-root.zip"),
+            WebHostFactory = new VpnHoodAppWebHostFactory()
+        };
+    }
+
+    // The tier every Connect build sells, with the two things only a channel may allow a buyer:
+    // typing a premium code in, and buying in an outside shop. Create leaves both off, which is what
+    // the App Store requires; a head whose channel permits one replaces the tier with this
+    // (AppPremiumOptions says why each is off by default).
+    public static AppPremiumOptions CreatePremium(bool allowImportAccessCode, bool isPurchaseUrlSupported)
+    {
+        return new AppPremiumOptions {
+            Features = ConnectAppResources.PremiumFeatures,
+            AllowImportAccessCode = allowImportAccessCode,
+            IsPurchaseUrlSupported = isPurchaseUrlSupported
+        };
+    }
+}

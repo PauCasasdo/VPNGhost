@@ -1,0 +1,39 @@
+<Project>
+
+  <!-- MSBuild imports only the NEAREST Directory.Build.props, so this file shadows src/apps' one (and
+       through it the repo's): import it first, as that one does the repo's. -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+
+  <!-- The Client app's identity, once for every head below: each builds its ids and the name it shows
+       from these (VpnHood.AppLogic.App.targets). The package title is stated, not derived from the name:
+       it is the Windows service, the Linux unit and the folders every install already has. -->
+  <PropertyGroup>
+    <VhAppIdBase>com.vpnhood.client</VhAppIdBase>
+    <VhAppName>VpnHood! CLIENT</VhAppName>
+    <VhAppPackageTitle>VpnHoodClient</VhAppPackageTitle>
+    <VhAppCommandName>vhclient</VhAppCommandName>
+    <!-- the Microsoft Store package's identity, which Partner Center gives when the app's name is reserved (the
+         product's Product identity page): the package's name and publisher, and the publisher's name the Store
+         shows. Every package of Client.Windows.Microsoft carries the name; only the Store's this publisher
+         (_publish.ps1 -store), a development one its certificate's. -->
+    <VhAppMsixIdentityName>OmegaHoodLLC.VpnHoodCLIENT</VhAppMsixIdentityName>
+    <VhAppMsixPublisher>CN=ABC26C70-B589-479C-8660-9346D4C735B0</VhAppMsixPublisher>
+    <VhAppMsixPublisherDisplayName>OmegaHood LLC</VhAppMsixPublisherDisplayName>
+    <!-- the Android and iOS icons, as SVGs (VpnHood.AppLogic.App.targets) -->
+    <VhAppIconsDir>$(MSBuildThisFileDirectory)icons</VhAppIconsDir>
+    <!-- the languages the words come in, as Android's per-app language list takes them
+         (VpnHood.AppLogic.App.Android.targets) -->
+    <VhAppLocaleConfig>$(MSBuildThisFileDirectory)Client/android/locales_config.xml</VhAppLocaleConfig>
+    <!-- the Windows setup's Welcome and Finish picture, a BMP it shows as it is (Publish-WinApp.ps1) -->
+    <VhAppSetupImage>$(MSBuildThisFileDirectory)setup.bmp</VhAppSetupImage>
+    <!-- the private settings, from the external ".user" folder: the product's project embeds them, and
+         the build reads the launch screen's theme from them (VpnHood.AppLogic.App.targets). Forward
+         slashes: the iOS head builds on macOS. -->
+    <VhAppSettingsFile>$(VhUserDir)/$(VhAppPackageTitle)/appsettings.json</VhAppSettingsFile>
+  </PropertyGroup>
+
+  <!-- After the values, as NuGet imports a package's props after Directory.Build.props: the same file
+       a package reference of VpnHood.AppLogic.App imports. -->
+  <Import Project="$(MSBuildThisFileDirectory)..\..\libs\AppLogic\VpnHood.AppLogic.App\buildTransitive\VpnHood.AppLogic.App.props" />
+
+</Project>

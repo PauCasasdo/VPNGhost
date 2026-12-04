@@ -1,0 +1,57 @@
+﻿<Project Sdk="MSTest.Sdk/4.5.3">
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+		<IsPackable>false</IsPackable>
+		<UseVSTest>true</UseVSTest>
+		<!--MSTest.Sdk injects the test packages implicitly; override its bundled versions via these properties, NOT
+		    PackageReference Update (which is a no-op against the SDK's late .targets Include). MSTestVersion defaults to
+		    the SDK's bundled version, so only the VSTest platform needs pinning to the latest.-->
+		<MicrosoftNETTestSdkVersion>18.12.0</MicrosoftNETTestSdkVersion>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Extensions.Logging.Console" Version="11.0.0" />
+		<PackageReference Include="PacketDotNet" Version="1.4.9-pre53" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\src\libs\AppLogic\VpnHood.AppLogic.Api.WebHost\VpnHood.AppLogic.Api.WebHost.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Client\VpnHood.Core.Client.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Filtering.Sqlite\VpnHood.Core.Filtering.Sqlite.csproj" />
+		<ProjectReference Include="..\..\src\libs\Net\VpnHood.Net.Quic.MsQuic\VpnHood.Net.Quic.MsQuic.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Server.Access.Managers.FileAccessManagers\VpnHood.Core.Server.Access.Managers.FileAccessManagers.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Server\VpnHood.Core.Server.csproj" />
+		<ProjectReference Include="..\..\src\libs\Core\VpnHood.Core.Client.VpnServices.Host.WindowsTun\VpnHood.Core.Client.VpnServices.Host.WindowsTun.csproj" />
+		<ProjectReference Include="..\..\src\libs\Net\VpnHood.Net.VpnAdapters.LinuxTun\VpnHood.Net.VpnAdapters.LinuxTun.csproj" />
+		<ProjectReference Include="..\..\src\libs\Net\VpnHood.Net.VpnAdapters.WinDivert\VpnHood.Net.VpnAdapters.WinDivert.csproj" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<!-- the iOS QUIC client's counters are plain .NET in a project only iOS builds: compiled here too, so their
+		     pairing is tested off the device -->
+		<Compile Include="..\..\src\libs\Net\VpnHood.Net.Quic.Ios\IosQuicDiagnostics.cs" Link="Quic\IosQuicDiagnostics.cs" />
+		<Compile Include="..\..\src\libs\Net\VpnHood.Net.Quic.Ios\IosQuicEventIds.cs" Link="Quic\IosQuicEventIds.cs" />
+
+		<!-- as is the iOS adapter's choice of its IPv6 routes -->
+		<Compile Include="..\..\src\libs\Net\VpnHood.Net.VpnAdapters.IosTun\IosTunRoutes.cs" Link="Device\IosTunRoutes.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<None Update="Assets\VpnHood.UnitTest.pfx">
+			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+		</None>
+	</ItemGroup>
+
+	<ItemGroup>
+	  <PackageReference Update="MSTest.TestAdapter" Version="4.4.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <PackageReference Update="MSTest.TestFramework" Version="4.4.1" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <PackageReference Update="Microsoft.NET.Test.Sdk" Version="18.10.1" />
+	</ItemGroup>
+
+</Project>

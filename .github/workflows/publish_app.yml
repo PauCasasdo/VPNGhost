@@ -1,0 +1,703 @@
+name: publish_app (reusable)
+
+# SINGLE SOURCE OF TRUTH for publishing a VpnHood app — client OR connect. Called via `uses:` by
+# publish_client.yml (this repo) and connect_publish.yml (the vpnhood/Vpnhood.App.Connect repo).
+# This is the public entry point: forkers pin it (e.g. @v1) — no leading underscore (that marks the
+# internal _build_app_* sub-modules this orchestrates).
+#
+# Orchestrates the small per-platform build modules (_build_app_{linux,windows,winstore,android,ios}.yml) and
+# adds the store-publish + GitHub-release jobs. A reusable workflow runs in the CALLER's context, so
+# github.repository / vars / secrets resolve to whichever repo invoked it: client releases to
+# vpnhood/VpnHood with the monorepo fastlane; connect releases to the Connect repo with the Connect
+# fastlane — one definition, no duplicated workflow. Build code is always checked out from
+# vpnhood/VpnHood into code/; the caller repo is checked out at the root for its fastlane/ + release
+# target. The `app` input (client|connect) drives every difference.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: "Which app to publish: client | connect"
+        type: string
+        required: true
+      code_ref:
+        description: "vpnhood/VpnHood branch or commit to build (blank = its default branch)"
+        type: string
+        required: false
+        default: ""
+      publish_release:
+        type: boolean
+        required: false
+        default: false
+      build_android:
+        type: boolean
+        required: false
+        default: true
+      publish_play:
+        type: boolean
+        required: false
+        default: true
+      only_aab:
+        type: boolean
+        required: false
+        default: false
+      build_ios:
+        type: boolean
+        required: false
+        default: true
+      publish_appstore:
+        type: boolean
+        required: false
+        default: true
+      # The Apple TV app beside the iPhone's, when its signing is set: on, as a release that leaves
+      # it off leaves the Apple TV on its old version.
+      publish_appletv:
+        type: boolean
+        required: false
+        default: true
+      rollout:
+        type: string
+        required: false
+        default: "100"
+      # The Microsoft Store edition: built when the caller's repo names its Store product in the MSSTORE_PRODUCT_ID
+      # variable, and handed to Partner Center on a stable release.
+      build_winstore:
+        type: boolean
+        required: false
+        default: true
+      publish_msstore:
+        type: boolean
+        required: false
+        default: true
+      # Galaxy Store: on a stable release, the Galaxy Store APK goes to Seller Portal as the app's update when the
+      # caller's repo names its app in the GALAXYSTORE_CONTENT_ID variable.
+      publish_galaxystore:
+        type: boolean
+        required: false
+        default: true
+      # The channel the CALLER intends to ship on. The channel that actually gets used is derived from
+      # pub/PubVersion.json (Play track, TestFlight-vs-App-Store lane, and the GitHub release flag all
+      # read it) — this input does not set it, it ASSERTS it, so a dispatch that disagrees with the
+      # version file fails before anything reaches a store instead of silently shipping to the wrong
+      # one. Optional (blank = warn and proceed) because publish_app.yml is the public entry point that
+      # the Connect repo and forkers pin: making it required would break every existing caller.
+      release_type:
+        description: "Channel this build must ship on: release | prerelease (blank = no assertion)"
+        type: string
+        required: false
+        default: ""
+
+env:
+  CODE_REPO: vpnhood/VpnHood
+
+jobs:
+  # Fail-closed gate: every build job needs this, so a mismatch costs one 10-second job instead of a
+  # wrong-channel release. See the release_type input above for why it is an assertion, not a setting.
+  verify-release-type:
+    runs-on: ubuntu-latest
+    # the channel pub/PubVersion.json gives, for the jobs that act on a stable release alone
+    outputs:
+      prerelease: ${{ steps.channel.outputs.prerelease }}
+    steps:
+      - name: Checkout the version file (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with:
+          repository: "${{ env.CODE_REPO }}"
+          ref: "${{ inputs.code_ref }}"
+          sparse-checkout: pub/PubVersion.json
+          sparse-checkout-cone-mode: false
+          path: code
+      - name: Verify the declared release type matches pub/PubVersion.json
+        id: channel
+        shell: bash
+        env:
+          DECLARED: ${{ inputs.release_type }}
+          CODE_REF: ${{ inputs.code_ref }}
+        run: |
+          set -e
+          VERSION=$(jq -r '.Version' code/pub/PubVersion.json)
+          PRERELEASE=$(jq -r '.Prerelease' code/pub/PubVersion.json)
+          case "$PRERELEASE" in true|True) ACTUAL=prerelease ;; *) ACTUAL=release ;; esac
+          if [ "$ACTUAL" = prerelease ]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -z "$DECLARED" ]; then
+            echo "::warning title=Release type not declared::No release_type was passed; shipping as '$ACTUAL' per pub/PubVersion.json (v$VERSION). Pass release_type to have this checked."
+            exit 0
+          fi
+          if [ "$DECLARED" != "$ACTUAL" ]; then
+            if [ "$DECLARED" = "prerelease" ]; then NEEDED=true; else NEEDED=false; fi
+            echo "::error title=Release type mismatch::Dispatched with release_type='$DECLARED', but pub/PubVersion.json at '$CODE_REF' says '$ACTUAL' (v$VERSION, Prerelease=$PRERELEASE). Nothing was built or published. To ship a '$DECLARED', run the Bump Version workflow with prerelease=$NEEDED first, then re-dispatch."
+            exit 1
+          fi
+          echo "✅ release_type='$DECLARED' matches pub/PubVersion.json (v$VERSION, Prerelease=$PRERELEASE)."
+
+  # The browser page every head embeds (assets/web-root.zip): built ONCE here and handed to every
+  # platform build as the `browser-page` artifact - one AOT publish of several minutes, not four, and
+  # every head ships the same page. A head build that finds no page warns and ships a web host with
+  # nothing to serve, so the platform builds `need` this job.
+  build-browser:
+    needs: [verify-release-type]
+    runs-on: ubuntu-latest
+    env:
+      PAGE_DIR: code/src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic.Browser
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      # The UI declares the look's package (VpnHood.AppUi.Assets.Classic), a submodule; fastlane/, the
+      # other submodule, stays out.
+      - name: Check out the asset submodule
+        run: git -C code submodule update --init --depth 1 src/libs/AppUi/VpnHood.AppUi.Assets.Classic
+      # The SDK global.json names, by its version: setup-dotnet reads that file's rollForward
+      # latestMajor as the LTS channel and installs .NET 10 instead.
+      - name: Read the SDK version global.json names
+        id: sdk
+        shell: pwsh
+        run: '"version=$((Get-Content code/global.json -Raw | ConvertFrom-Json).sdk.version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-dotnet@v6
+        with: { dotnet-version: "${{ steps.sdk.outputs.version }}" }
+      - name: Install .NET WebAssembly workload
+        working-directory: code
+        run: dotnet workload install wasm-tools
+      - name: Publish the browser page
+        shell: pwsh
+        run: |
+          & "$env:GITHUB_WORKSPACE/$env:PAGE_DIR/_publish.ps1"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-page
+          if-no-files-found: error
+          retention-days: 1
+          path: code/src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic/buildTransitive/web-root.zip
+
+  # The page reads and writes the app's API only through AppApiJsonContext, and a type missing from
+  # that list gives no trim warning: it throws when the page makes that call. The platform builds
+  # `need` this job, so nothing ships with one. It stands beside build-browser, which takes longer,
+  # so a publish waits no longer for it.
+  test-app-api-types:
+    needs: [verify-release-type]
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      # The SDK global.json names, by its version: setup-dotnet reads that file's rollForward
+      # latestMajor as the LTS channel and installs .NET 10 instead.
+      - name: Read the SDK version global.json names
+        id: sdk
+        shell: pwsh
+        run: '"version=$((Get-Content code/global.json -Raw | ConvertFrom-Json).sdk.version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-dotnet@v6
+        with: { dotnet-version: "${{ steps.sdk.outputs.version }}" }
+      # TreatNoTestsAsError: a renamed test would otherwise match nothing and pass.
+      - name: Test that every API call finds its JSON types
+        working-directory: code
+        run: dotnet test tests/VpnHood.AppLogic.Test/VpnHood.AppLogic.Test.csproj -c Release --filter "FullyQualifiedName~AppApiJsonTypesTest" -- RunConfiguration.TreatNoTestsAsError=true
+
+  # --- Per-platform builds: each is a small standalone reusable module (single source of truth). ---
+  build-linux:
+    # TEMP/opt: skipped when only_aab is set so the Android/Play path can be iterated quickly.
+    needs: [verify-release-type, build-browser, test-app-api-types]
+    if: ${{ inputs.only_aab != true }}
+    uses: ./.github/workflows/_build_app_linux.yml
+    with: { app: "${{ inputs.app }}", code_ref: "${{ inputs.code_ref }}" }
+    secrets: inherit
+
+  build-windows:
+    needs: [verify-release-type, build-browser, test-app-api-types]
+    if: ${{ inputs.only_aab != true }}
+    uses: ./.github/workflows/_build_app_windows.yml
+    with: { app: "${{ inputs.app }}", code_ref: "${{ inputs.code_ref }}" }
+    secrets: inherit
+
+  # The Microsoft Store edition, for a caller whose repo names its Store product (MSSTORE_PRODUCT_ID). Built on a
+  # prerelease too, so a change that breaks the package fails before the stable release.
+  build-winstore:
+    needs: [verify-release-type, build-browser, test-app-api-types]
+    if: ${{ inputs.build_winstore != false && inputs.only_aab != true && vars.MSSTORE_PRODUCT_ID != '' }}
+    uses: ./.github/workflows/_build_app_winstore.yml
+    with: { app: "${{ inputs.app }}", code_ref: "${{ inputs.code_ref }}" }
+    secrets: inherit
+
+  build-android:
+    needs: [verify-release-type, build-browser, test-app-api-types]
+    if: ${{ inputs.build_android == true }}
+    uses: ./.github/workflows/_build_app_android.yml
+    with: { app: "${{ inputs.app }}", code_ref: "${{ inputs.code_ref }}" }
+    secrets: inherit
+
+  # iOS build (client and connect). Off for connect unless the caller passes build_ios=true.
+  build-ios:
+    needs: [verify-release-type, build-browser, test-app-api-types]
+    if: ${{ inputs.build_ios != false && inputs.only_aab != true }}
+    uses: ./.github/workflows/_build_app_ios.yml
+    with: { app: "${{ inputs.app }}", code_ref: "${{ inputs.code_ref }}" }
+    secrets: inherit
+
+  # --- Store publish + release: run in the CALLER's context (its fastlane, secrets, release repo). ---
+
+  # Publish the AAB to Google Play from the CI artifact, using the CALLER repo's fastlane (at root).
+  publish-play-android:
+    needs: [build-android]
+    if: needs.build-android.result == 'success' && inputs.publish_play != false
+    runs-on: ubuntu-latest
+    env:
+      GOOGLE_PLAY_API_KEY: ${{ secrets.GOOGLE_PLAY_API_KEY }}
+    steps:
+      - name: Checkout caller repo (fastlane, at root)
+        uses: actions/checkout@v7
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      - name: Warn if Google Play API key is missing
+        if: env.GOOGLE_PLAY_API_KEY == ''
+        run: echo "::warning title=Google Play publish skipped::GOOGLE_PLAY_API_KEY is not set; the AAB will NOT be uploaded to Google Play and no Play-signed APK will be attached to the release."
+      - name: Download built AAB artifact
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app }}-android-google-aab
+          path: aab
+      - name: Resolve version, track, and paths
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        shell: bash
+        run: |
+          set -e
+          AAB_FILE=$(ls aab/*.aab 2>/dev/null | head -n1 || true)
+          META_FILE=$(ls aab/*-android.json 2>/dev/null | head -n1 || true)
+          if [ -z "$AAB_FILE" ] || [ -z "$META_FILE" ]; then
+            echo "❌ AAB or its -android.json metadata not found in the build-android artifact"; exit 1
+          fi
+          VERSION_NAME=$(jq -r '.Version' "$META_FILE")
+          VERSION_CODE=$(jq -r '(.VersionCode // .Build // .BuildNumber // "")' "$META_FILE")
+          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" = "null" ]; then
+            if echo "$VERSION_NAME" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              VERSION_CODE=$(echo "$VERSION_NAME" | awk -F'.' '{print $3}')
+            else
+              VERSION_CODE=$(echo "$VERSION_NAME" | tr -cd '0-9' | tail -c 9)
+            fi
+          fi
+          ROLLOUT_PCT="${{ inputs.rollout }}"
+          case "$ROLLOUT_PCT" in ''|*[!0-9]*) ROLLOUT_PCT=100 ;; esac
+          if [ "$ROLLOUT_PCT" -ge 100 ]; then ROLLOUT=""; else ROLLOUT=$(awk "BEGIN{printf \"%.2f\", $ROLLOUT_PCT/100}"); fi
+          PRERELEASE=$(jq -r '.Prerelease' code/pub/PubVersion.json)
+          if [ "$PRERELEASE" = "true" ] || [ "$PRERELEASE" = "True" ]; then TRACK=alpha; else TRACK=production; fi
+          if [ "$TRACK" != "production" ]; then ROLLOUT=""; fi
+          {
+            echo "AAB_PATH=$GITHUB_WORKSPACE/$AAB_FILE"
+            echo "VERSION_NAME=$VERSION_NAME"
+            echo "VERSION_CODE=$VERSION_CODE"
+            echo "ROLLOUT=$ROLLOUT"
+            echo "TRACK=$TRACK"
+          } >> $GITHUB_ENV
+          echo "✅ VersionName=$VERSION_NAME VersionCode=$VERSION_CODE Track=$TRACK Rollout='$ROLLOUT'"
+      - name: Set up Java
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "17" }
+      - name: Set up Ruby
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3", bundler-cache: false }
+      - name: Install Fastlane
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        run: gem install fastlane --no-document
+      - name: Upload AAB to Google Play (Fastlane)
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        run: |
+          echo "Uploading $AAB_PATH (versionCode=$VERSION_CODE rollout='$ROLLOUT') to track $TRACK"
+          if ! fastlane android playstore \
+            version_name:"$VERSION_NAME" \
+            version_code:"$VERSION_CODE" \
+            aab:"$AAB_PATH" \
+            track:"$TRACK" \
+            rollout:"$ROLLOUT"; then
+            echo "::error title=Google Play upload failed::Fastlane could not upload the AAB to track '$TRACK' (declared versionCode=$VERSION_CODE). 'Version code N has already been used' means the AAB's embedded versionCode is N — verify ApplicationVersion=$VERSION_CODE."
+            exit 1
+          fi
+      - name: Download Play-signed universal APK (Fastlane)
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        run: |
+          fastlane android download_signed version_code:"$VERSION_CODE"
+          SIGNED=$(find fastlane -type f -name "*.apk" | head -n1 || true)
+          if [ -z "$SIGNED" ]; then echo "❌ No Play-signed APK found after download"; exit 1; fi
+          BASE=$(basename "$AAB_PATH" .aab)
+          mkdir -p "$GITHUB_WORKSPACE/play-signed"
+          cp "$SIGNED" "$GITHUB_WORKSPACE/play-signed/${BASE}.apk"
+          echo "✅ Play-signed APK staged: play-signed/${BASE}.apk"
+      - name: Upload Play-signed APK artifact
+        if: env.GOOGLE_PLAY_API_KEY != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.app }}-android-play-signed
+          if-no-files-found: error
+          retention-days: 1
+          path: play-signed/**
+
+  publish-appstore-ios:
+    needs: [build-ios]
+    if: needs.build-ios.result == 'success' && inputs.publish_appstore != false
+    # The build's image: on 2026-11-04 macos-26 had no arm64 machine for 15 minutes and GitHub
+    # cancelled the upload ("not acquired by Runner of type hosted"), while xcode-27 gave the
+    # builds one at once.
+    runs-on: xcode-27
+    env:
+      APPSTORE_CONNECT_API_KEY: ${{ secrets.APPSTORE_CONNECT_API_KEY }}
+      APPSTORE_CONNECT_API_KEY_ID: ${{ secrets.APPSTORE_CONNECT_API_KEY_ID }}
+      APPSTORE_CONNECT_ISSUER_ID: ${{ secrets.APPSTORE_CONNECT_ISSUER_ID }}
+      APPLE_DISTRIBUTION_CERT_BASE64: ${{ secrets.APPLE_DISTRIBUTION_CERT_BASE64 }}
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      - name: Warn if App Store Connect API key is missing
+        if: env.APPSTORE_CONNECT_API_KEY == ''
+        run: echo "::warning title=App Store publish skipped::APPSTORE_CONNECT_API_KEY is not set; the .ipa will NOT be uploaded to TestFlight/App Store."
+      - name: Download iOS artifact
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app }}-ios
+          path: ios
+      - name: Resolve ipa + track
+        if: env.APPSTORE_CONNECT_API_KEY != ''
+        shell: bash
+        run: |
+          set -e
+          # The iPhone's .ipa, and the Apple TV's beside it when its signing is set (<title>-tvos.ipa)
+          # and publish_appletv asks for it.
+          IPA=$(ls ios/*-ios.ipa 2>/dev/null | head -n1 || true)
+          if [ "${{ inputs.publish_appletv }}" = "true" ]; then
+            echo "TV_IPA_PATH=$(ls ios/*-tvos.ipa 2>/dev/null | head -n1 || true)" >> $GITHUB_ENV
+          else
+            echo "TV_IPA_PATH=" >> $GITHUB_ENV
+          fi
+          if [ -z "$IPA" ]; then
+            if [ -n "$APPLE_DISTRIBUTION_CERT_BASE64" ]; then
+              echo "::error title=iOS upload has no .ipa::A signed App Store build was intended (upload key + distribution cert set) but build-ios produced no .ipa. This is a real signing/build failure."
+              exit 1
+            fi
+            echo "::warning title=No .ipa to upload::build-ios produced no .ipa (unsigned build); nothing to send to App Store Connect."
+            echo "IPA_PATH=" >> $GITHUB_ENV
+          else
+            echo "IPA_PATH=$IPA" >> $GITHUB_ENV
+          fi
+          PRERELEASE=$(jq -r '.Prerelease' code/pub/PubVersion.json)
+          # A prerelease goes to TestFlight, a stable release to the App Store.
+          if [ "$PRERELEASE" = "true" ] || [ "$PRERELEASE" = "True" ]; then
+            echo "LANE=testflight" >> $GITHUB_ENV
+          else
+            echo "LANE=appstore" >> $GITHUB_ENV
+          fi
+      - name: Set up Ruby
+        if: env.APPSTORE_CONNECT_API_KEY != '' && env.IPA_PATH != ''
+        uses: ruby/setup-ruby@v1
+        with: { ruby-version: "3.3", bundler-cache: false }
+      - name: Install Fastlane
+        if: env.APPSTORE_CONNECT_API_KEY != '' && env.IPA_PATH != ''
+        run: gem install fastlane --no-document
+      - name: Write ASC API key
+        if: env.APPSTORE_CONNECT_API_KEY != '' && env.IPA_PATH != ''
+        shell: bash
+        run: |
+          mkdir -p asc
+          jq -n --arg kid "$APPSTORE_CONNECT_API_KEY_ID" --arg iss "$APPSTORE_CONNECT_ISSUER_ID" --arg key "$APPSTORE_CONNECT_API_KEY" \
+            '{key_id:$kid, issuer_id:$iss, key:$key, in_house:false}' > asc/api_key.json
+      - name: Upload to TestFlight / App Store (Fastlane)
+        if: env.APPSTORE_CONNECT_API_KEY != '' && env.IPA_PATH != ''
+        run: |
+          if [ "$LANE" = "testflight" ]; then
+            echo "Uploading $IPA_PATH to TestFlight"
+            if ! fastlane run upload_to_testflight ipa:"$IPA_PATH" api_key_path:asc/api_key.json skip_waiting_for_build_processing:true; then
+              echo "::error title=TestFlight upload failed::Fastlane pilot could not upload the .ipa. A common cause is a CFBundleVersion that is not higher than the last build."
+              exit 1
+            fi
+            if [ -n "$TV_IPA_PATH" ]; then
+              echo "Uploading $TV_IPA_PATH to TestFlight (Apple TV)"
+              if ! fastlane run upload_to_testflight ipa:"$TV_IPA_PATH" app_platform:appletvos api_key_path:asc/api_key.json skip_waiting_for_build_processing:true; then
+                echo "::error title=TestFlight upload failed (Apple TV)::Fastlane pilot could not upload the Apple TV .ipa. Check that the app's App Store record has the tvOS platform."
+                exit 1
+              fi
+            fi
+          else
+            echo "Uploading $IPA_PATH to App Store Connect (App Store track)"
+            if ! fastlane run upload_to_app_store ipa:"$IPA_PATH" api_key_path:asc/api_key.json skip_metadata:true skip_screenshots:true submit_for_review:false force:true precheck_include_in_app_purchases:false; then
+              echo "::error title=App Store upload failed::Fastlane deliver could not upload the .ipa. Verify signing and that CFBundleVersion is higher than the last build."
+              exit 1
+            fi
+            if [ -n "$TV_IPA_PATH" ]; then
+              echo "Uploading $TV_IPA_PATH to App Store Connect (App Store track, Apple TV)"
+              if ! fastlane run upload_to_app_store ipa:"$TV_IPA_PATH" platform:appletvos api_key_path:asc/api_key.json skip_metadata:true skip_screenshots:true submit_for_review:false force:true precheck_include_in_app_purchases:false; then
+                echo "::error title=App Store upload failed (Apple TV)::Fastlane deliver could not upload the Apple TV .ipa. Check that the app's App Store record has the tvOS platform."
+                exit 1
+              fi
+            fi
+          fi
+
+  # Hands the Store package to Partner Center on a stable release, by Microsoft's Store Developer CLI (msstore): a
+  # new submission made from the last published one, whose old package it replaces, sent to certification. The
+  # listing, the notes for certification and the publish mode stay as Partner Center has them; the notes are the
+  # product's (Supplemental info), not a submission's. The caller's credentials are an Entra app of the Partner
+  # Center account's tenant with the Manager role (docs/publish-your-app/microsoft-store.md).
+  publish-msstore:
+    needs: [verify-release-type, build-winstore]
+    if: needs.build-winstore.result == 'success' && inputs.publish_msstore != false && needs.verify-release-type.outputs.prerelease == 'false'
+    runs-on: windows-latest
+    # msstore waits while Partner Center takes the commit in; certification itself is not waited for
+    timeout-minutes: 60
+    env:
+      MSSTORE_TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
+      MSSTORE_SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
+      MSSTORE_CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
+      MSSTORE_CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+      MSSTORE_PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
+      MSSTORE_TELEMETRY_OPTOUT: "1"
+      # a fixed release of the CLI, checked against its published SHA-256
+      MSSTORE_CLI_VERSION: v0.4.4
+    steps:
+      - name: Warn if the Partner Center credentials are missing
+        if: env.MSSTORE_CLIENT_SECRET == ''
+        run: echo "::warning title=Microsoft Store publish skipped::MSSTORE_CLIENT_SECRET is not set; the Store package was built but NOT submitted to Partner Center."
+      - name: Download the Store package
+        if: env.MSSTORE_CLIENT_SECRET != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app }}-winstore
+          path: winstore
+      - name: Install the Microsoft Store Developer CLI
+        if: env.MSSTORE_CLIENT_SECRET != ''
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "msstore"
+          gh release download $env:MSSTORE_CLI_VERSION -R microsoft/msstore-cli -p "MSStoreCLI-win-x64.zip*" -D $dir
+          if ($LASTEXITCODE -ne 0) { throw "Could not download msstore $env:MSSTORE_CLI_VERSION." }
+          $want = ((Get-Content (Join-Path $dir "MSStoreCLI-win-x64.zip.sha256.txt") -Raw).Trim() -split '\s+')[0]
+          $have = (Get-FileHash (Join-Path $dir "MSStoreCLI-win-x64.zip") -Algorithm SHA256).Hash
+          if ($want -ne $have) { throw "msstore's SHA-256 is $have, where its release says $want." }
+          Expand-Archive (Join-Path $dir "MSStoreCLI-win-x64.zip") -DestinationPath (Join-Path $dir "cli")
+          Join-Path $dir "cli" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Submit to Partner Center
+        if: env.MSSTORE_CLIENT_SECRET != ''
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MSSTORE_TENANT_ID) -or [string]::IsNullOrWhiteSpace($env:MSSTORE_SELLER_ID) -or [string]::IsNullOrWhiteSpace($env:MSSTORE_CLIENT_ID)) {
+            throw "MSSTORE_CLIENT_SECRET is set but MSSTORE_TENANT_ID, MSSTORE_SELLER_ID or MSSTORE_CLIENT_ID is not."
+          }
+          $package = @(Get-ChildItem winstore -Filter *.msix)
+          if ($package.Count -ne 1) { throw "Expected one .msix in the Store package's artifact, found $($package.Count)." }
+          msstore reconfigure --tenantId $env:MSSTORE_TENANT_ID --sellerId $env:MSSTORE_SELLER_ID --clientId $env:MSSTORE_CLIENT_ID --clientSecret $env:MSSTORE_CLIENT_SECRET
+          if ($LASTEXITCODE -ne 0) { throw "msstore could not sign in to Partner Center (exit $LASTEXITCODE)." }
+          msstore publish $package[0].FullName -id $env:MSSTORE_PRODUCT_ID
+          if ($LASTEXITCODE -ne 0) { throw "msstore could not submit $($package[0].Name) to product $env:MSSTORE_PRODUCT_ID (exit $LASTEXITCODE)." }
+          msstore submission status $env:MSSTORE_PRODUCT_ID
+
+  # Galaxy Store: the release's Galaxy Store APK, with the listing as Play has it in the caller's fastlane tree (each
+  # language's title, description, What's new and phone screenshots), as the app's update, submitted for Samsung's
+  # review (pub/lib/publish-galaxystore.mjs). A stable release only. It leaves Galaxy
+  # Store alone while a submission there is in review, or when the live app already has this version. The release
+  # does not wait for it: a failure here leaves the other stores and the GitHub release as they are.
+  publish-galaxystore:
+    needs: [verify-release-type, build-android]
+    if: needs.build-android.result == 'success' && inputs.publish_galaxystore != false && needs.verify-release-type.outputs.prerelease == 'false' && vars.GALAXYSTORE_CONTENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GALAXYSTORE_SERVICE_ACCOUNT_ID: ${{ secrets.GALAXYSTORE_SERVICE_ACCOUNT_ID }}
+      GALAXYSTORE_PRIVATE_KEY: ${{ secrets.GALAXYSTORE_PRIVATE_KEY }}
+    steps:
+      - name: Warn if the Seller Portal credentials are missing
+        if: env.GALAXYSTORE_PRIVATE_KEY == ''
+        run: echo "::warning title=Galaxy Store publish skipped::GALAXYSTORE_PRIVATE_KEY is not set; the Galaxy Store APK was built but NOT sent to Seller Portal."
+      - name: Checkout caller repo (its listing, at root)
+        if: env.GALAXYSTORE_PRIVATE_KEY != ''
+        uses: actions/checkout@v7
+      - name: Checkout code (${{ env.CODE_REPO }})
+        if: env.GALAXYSTORE_PRIVATE_KEY != ''
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      - name: Download the Galaxy Store APK
+        if: env.GALAXYSTORE_PRIVATE_KEY != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app }}-android-samsung-apk
+          path: galaxystore
+      - name: Send it to Seller Portal
+        if: env.GALAXYSTORE_PRIVATE_KEY != ''
+        shell: bash
+        env:
+          GALAXYSTORE_CONTENT_ID: ${{ vars.GALAXYSTORE_CONTENT_ID }}
+          # Google Mobile Services in the binary (AdMob, Firebase): Y or N, as the app's Seller Portal binary says
+          GALAXYSTORE_GMS: ${{ vars.GALAXYSTORE_GMS || 'Y' }}
+        run: |
+          set -e
+          APK=$(find galaxystore -name '*.apk' | head -n1)
+          [ -n "$APK" ] || { echo "No APK in the ${{ inputs.app }}-android-samsung-apk artifact"; exit 1; }
+          VERSION=$(jq -r .Version code/pub/PubVersion.json)
+          node code/pub/lib/publish-galaxystore.mjs --apk "$APK" --content-id "$GALAXYSTORE_CONTENT_ID" \
+            --version-code "${VERSION##*.}" --gms "$GALAXYSTORE_GMS" --metadata fastlane/metadata/android
+
+  # Goes out when Linux, which every release has, succeeded and nothing else failed or was cancelled; a
+  # skipped job only leaves its platform off. Cancelled counts because GitHub can cancel one job and run
+  # the rest on, and !cancelled() rather than always() keeps a run someone stopped from releasing.
+  release:
+    needs: [build-linux, build-windows, build-android, publish-play-android, build-ios, publish-appstore-ios]
+    if: >-
+      ${{ !cancelled()
+        && inputs.publish_release == true
+        && needs.build-linux.result == 'success'
+        && !contains(needs.*.result, 'failure')
+        && !contains(needs.*.result, 'cancelled') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write   # to delete this run's artifacts in the final step
+    env:
+      PKG: ${{ inputs.app == 'connect' && 'VpnHoodConnect' || 'VpnHoodClient' }}
+      DROP_TAG: ${{ inputs.app == 'connect' && '#client' || '#connect' }}
+      # Where the release lands. The CALLER repo by default — right whenever the repo that dispatches
+      # also owns the Releases page (connect, and the monorepo itself). A store-asset repo that must
+      # release ELSEWHERE sets a VH_PUBLISH_REPO variable on itself: the client publishes from
+      # Vpnhood.App.Client, but its downloads stay on vpnhood/VpnHood, so every existing link, badge
+      # and updater URL keeps working. `vars` resolves in the CALLER's context inside a reusable
+      # workflow, so this needs no new input and a caller without the variable is unaffected.
+      RELEASE_REPO: ${{ inputs.app == 'connect' && (vars.VH_CONNECT_PUBLISH_REPO || vars.VH_PUBLISH_REPO || github.repository) || (vars.VH_PUBLISH_REPO || github.repository) }}
+      VH_PUBLISH_REPO: ${{ inputs.app != 'connect' && (vars.VH_PUBLISH_REPO || github.repository) || '' }}
+      VH_CONNECT_PUBLISH_REPO: ${{ inputs.app == 'connect' && (vars.VH_CONNECT_PUBLISH_REPO || vars.VH_PUBLISH_REPO || github.repository) || '' }}
+    steps:
+      - name: Checkout code (${{ env.CODE_REPO }})
+        uses: actions/checkout@v7
+        with: { repository: "${{ env.CODE_REPO }}", ref: "${{ inputs.code_ref }}", path: code }
+      # The SDK global.json names, by its version: setup-dotnet reads that file's rollForward
+      # latestMajor as the LTS channel and installs .NET 10 instead.
+      - name: Read the SDK version global.json names
+        id: sdk
+        shell: pwsh
+        run: '"version=$((Get-Content code/global.json -Raw | ConvertFrom-Json).sdk.version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/setup-dotnet@v6
+        with: { dotnet-version: "${{ steps.sdk.outputs.version }}" }
+      # Stage the artifacts in the EXACT dir Publish-GithubRelease.ps1 reads. pub/lib/Common.ps1 resolves
+      # $releaseRootDir to pub/bin/<tag> on a prerelease but pub/bin/latest on a STABLE release (the local
+      # per-platform publishers write both dirs; CI's artifacts only ever land in one). Deriving it from
+      # Common keeps ONE source of truth for that layout — rebuilding the tag here instead sent every
+      # stable release's assets to pub/bin/v<version>, where the script never looks, so it aborted with
+      # "No release assets were produced".
+      - name: Resolve module dir
+        shell: pwsh
+        run: |
+          . "$env:GITHUB_WORKSPACE/code/pub/lib/Common.ps1"
+          "MODULE_DIR=$releaseRootDir/$env:PKG" | Out-File -FilePath $env:GITHUB_ENV -Append
+      # Reassemble the code/pub/bin/<tag>/<pkg> layout Publish-GithubRelease.ps1 expects. Each platform is
+      # judged by its own job: a job that succeeded left its files, so a missing one stops the release, as
+      # the script only warns and a release without a platform's feed leaves its updater with a 404.
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.app }}-linux
+          path: ${{ env.MODULE_DIR }}
+      - uses: actions/download-artifact@v8
+        if: needs.build-windows.result == 'success'
+        with:
+          name: ${{ inputs.app }}-windows
+          path: ${{ env.MODULE_DIR }}/windows-web
+      - uses: actions/download-artifact@v8
+        if: needs.build-android.result == 'success'
+        with:
+          name: ${{ inputs.app }}-android-google-aab
+          path: ${{ env.MODULE_DIR }}/android-google
+      - uses: actions/download-artifact@v8
+        if: needs.build-android.result == 'success'
+        with:
+          name: ${{ inputs.app }}-android-web-apk
+          path: ${{ env.MODULE_DIR }}/android-web
+      - uses: actions/download-artifact@v8
+        if: needs.build-android.result == 'success'
+        with:
+          name: ${{ inputs.app }}-android-web-arm64
+          path: ${{ env.MODULE_DIR }}/android-web-arm64
+      - uses: actions/download-artifact@v8
+        if: needs.build-android.result == 'success' && inputs.app == 'client'
+        with:
+          name: ${{ inputs.app }}-android-fdroid-arm64
+          path: ${{ env.MODULE_DIR }}/android-fdroid-arm64
+      # The one that may be absent: with no Play key its job succeeds and makes no file. A pattern may find
+      # nothing, where a name is an error.
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.app }}-android-play-signed
+          merge-multiple: true
+          path: ${{ env.MODULE_DIR }}/android-google
+      # Resolve the exact commit the version tag will be pinned to. The tag is created in the RELEASE
+      # repo, so --target MUST name a commit that exists THERE; left unset, GitHub silently falls back
+      # to that repo's default-branch tip, which is not the released code (and changes meaning whenever
+      # the default branch does). Keying this off the release repo rather than the caller is what makes
+      # "publish from the store-asset repo, release into the monorepo" land on the built commit: the
+      # caller's own SHA does not exist in the monorepo at all.
+      - name: Resolve release target commit
+        shell: bash
+        run: |
+          set -e
+          CODE_COMMIT=$(git -C code rev-parse HEAD)
+          if [ "$RELEASE_REPO" = "${{ env.CODE_REPO }}" ]; then
+            # Releasing into the monorepo: tag the code commit that was actually built.
+            RELEASE_TARGET="$CODE_COMMIT"
+          else
+            # Releasing to a thin caller repo (connect): it holds no source, so tag its own commit —
+            # the one carrying the fastlane/config used. The built code commit goes in the release note.
+            RELEASE_TARGET="${{ github.sha }}"
+          fi
+          echo "CODE_COMMIT=$CODE_COMMIT" >> $GITHUB_ENV
+          echo "RELEASE_TARGET=$RELEASE_TARGET" >> $GITHUB_ENV
+          # Split for the App-token step, which wants owner and bare repo name separately.
+          echo "RELEASE_REPO_OWNER=${RELEASE_REPO%%/*}" >> $GITHUB_ENV
+          echo "RELEASE_REPO_NAME=${RELEASE_REPO#*/}" >> $GITHUB_ENV
+          echo "✅ release repo=$RELEASE_REPO tag target=$RELEASE_TARGET (built from ${{ env.CODE_REPO }}@$CODE_COMMIT)"
+      # Releasing into a repo OTHER than the one running this workflow cannot use github.token — that
+      # token is scoped to the caller. The store-asset repo holds the credentials of a GitHub App
+      # installed on the release repo and mints a short-lived installation token here. No App
+      # configured (or releasing to itself) -> github.token, so every existing caller is untouched.
+      - name: Mint a release token for ${{ env.RELEASE_REPO }}
+        id: release_token
+        if: ${{ env.RELEASE_REPO != github.repository && vars.PUBLISHER_APP_CLIENT_ID != '' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PUBLISHER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PUBLISHER_APP_PRIVATE_KEY }}
+          owner: ${{ env.RELEASE_REPO_OWNER }}
+          repositories: ${{ env.RELEASE_REPO_NAME }}
+      # Fail loud rather than silently releasing to the wrong place: a caller that asked for a
+      # cross-repo release but has no App credentials would otherwise fall back to github.token and
+      # die deep inside gh with a bare 404.
+      - name: Require a release token for a cross-repo release
+        if: ${{ env.RELEASE_REPO != github.repository && vars.PUBLISHER_APP_CLIENT_ID == '' }}
+        run: |
+          echo "::error title=Missing release credentials::VH_PUBLISH_REPO points at $RELEASE_REPO, but this repo has no PUBLISHER_APP_CLIENT_ID/PUBLISHER_APP_PRIVATE_KEY. github.token cannot write to another repository."
+          exit 1
+      - name: Create GitHub release (${{ env.RELEASE_REPO }})
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ steps.release_token.outputs.token || github.token }}
+        run: |
+          . "$env:GITHUB_WORKSPACE/code/pub/lib/Resolve-PublishRepo.ps1"
+          $slug = if ("${{ inputs.app }}" -eq "connect") { Resolve-PublishRepoSlug -Connect } else { Resolve-PublishRepoSlug }
+          & "$env:GITHUB_WORKSPACE/code/pub/lib/Publish-GithubRelease.ps1" `
+            -packageDirName "$env:PKG" `
+            -repoName $slug `
+            -dropChangelogTag "$env:DROP_TAG" `
+            -targetCommitish "$env:RELEASE_TARGET" `
+            -codeCommit "$env:CODE_COMMIT"
+      # All but the Galaxy Store APK, which goes up to the store by hand from this run. Only after a
+      # release that worked: re-running a failed one needs them.
+      - name: Delete this run's artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(gh api --paginate \
+            "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" \
+            --jq '.artifacts[] | select(.name | endswith("-android-samsung-apk") | not) | .id')
+          if [ -z "$ids" ]; then echo "No artifacts to delete."; exit 0; fi
+          for id in $ids; do
+            echo "Deleting artifact id=$id"
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" || true
+          done

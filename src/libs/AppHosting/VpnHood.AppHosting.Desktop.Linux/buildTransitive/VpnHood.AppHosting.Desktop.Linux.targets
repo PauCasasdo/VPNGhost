@@ -1,0 +1,85 @@
+<Project>
+	<!-- The app's icon as Linux reads it. A Linux executable holds no icon, so the pictures of the one
+	     the head names - ApplicationIcon, as a Windows head names it - are written out and placed
+	     beside the binary, built and published alike: the largest as AppIcon.png, each other as
+	     AppIcon-<pixels>.png. The window's tray draws them with the connection's badge, each size from
+	     its own picture (AvaloniaDesktopTray), and the installer gives them the menu entry
+	     (install-client.sh), so a small icon is the picture drawn for its size, as on Windows, not the
+	     large one shrunk. So an app has one icon, and the build makes what each platform reads of it.
+	     The largest picture must be stored as PNG in the icon, as icon editors store their 256 px one:
+	     a bitmap fails the build. A smaller one stored as a bitmap is left out, and Linux shrinks the
+	     next larger. A head that names no icon gets none - the menu shows the desktop's own, and the
+	     tray the badge alone. -->
+	<UsingTask TaskName="VhWriteAppIconPng" TaskFactory="RoslynCodeTaskFactory"
+	           AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+		<ParameterGroup>
+			<IconFile ParameterType="System.String" Required="true" />
+			<PngFolder ParameterType="System.String" Required="true" />
+		</ParameterGroup>
+		<Task>
+			<Code Type="Fragment" Language="cs"><![CDATA[
+// ICONDIR: reserved, type and count; then 16 bytes a picture - its width (0 is 256) first, its
+// length and offset last. An earlier build's pictures go first, so a failed one leaves none.
+if (Directory.Exists(PngFolder))
+    Directory.Delete(PngFolder, true);
+
+var icon = File.ReadAllBytes(IconFile);
+var count = icon.Length < 6 || BitConverter.ToUInt16(icon, 2) != 1 ? 0 : BitConverter.ToUInt16(icon, 4);
+var pictures = new List<KeyValuePair<int, byte[]>>();
+var largestWidth = 0;
+for (var i = 0; i < count && 6 + 16 * (i + 1) <= icon.Length; i++) {
+    var width = icon[6 + 16 * i] == 0 ? 256 : icon[6 + 16 * i];
+    largestWidth = Math.Max(largestWidth, width);
+    var length = (int)BitConverter.ToUInt32(icon, 6 + 16 * i + 8);
+    var offset = (int)BitConverter.ToUInt32(icon, 6 + 16 * i + 12);
+    var isPng = length > 8 && offset > 0 && offset + length <= icon.Length &&
+                icon[offset] == 0x89 && icon[offset + 1] == 0x50 && icon[offset + 2] == 0x4E && icon[offset + 3] == 0x47;
+    if (isPng) {
+        var png = new byte[length];
+        Array.Copy(icon, offset, png, 0, length);
+        pictures.Add(new KeyValuePair<int, byte[]>(width, png));
+    }
+}
+
+if (largestWidth == 0) {
+    Log.LogError("The app's icon (ApplicationIcon) is not an icon file: {0}", IconFile);
+}
+else if (!pictures.Exists(x => x.Key == largestWidth)) {
+    Log.LogError("The app's icon (ApplicationIcon) stores its largest picture, {0} px, as a bitmap, which Linux cannot show: save the icon with that picture as PNG. {1}", largestWidth, IconFile);
+}
+else {
+    Directory.CreateDirectory(PngFolder);
+    foreach (var picture in pictures) {
+        var name = picture.Key == largestWidth ? "AppIcon.png" : "AppIcon-" + picture.Key + ".png";
+        File.WriteAllBytes(Path.Combine(PngFolder, name), picture.Value);
+    }
+}
+]]></Code>
+		</Task>
+	</UsingTask>
+
+	<Target Name="_VhGetAppIconPngPaths">
+		<PropertyGroup>
+			<_VhAppIconFile>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(ApplicationIcon)'))))</_VhAppIconFile>
+			<_VhAppIconFolder>$([System.IO.Path]::GetFullPath('$(IntermediateOutputPath)vh-app-icon'))</_VhAppIconFolder>
+		</PropertyGroup>
+	</Target>
+
+	<!-- Written only when the icon changed; placed also when the write is skipped as up to date, as
+	     MSBuild infers a skipped target's items. A failed write leaves no picture to place: the build
+	     goes on after it, and would otherwise fail a second time copying it. -->
+	<Target Name="_VhAddAppIconPngToOutput" BeforeTargets="AssignTargetPaths" DependsOnTargets="_VhGetAppIconPngPaths"
+	        Inputs="$(_VhAppIconFile)" Outputs="$(_VhAppIconFolder)\AppIcon.png"
+	        Condition="('$(OutputType)' == 'Exe' Or '$(OutputType)' == 'WinExe') And '$(ApplicationIcon)' != ''">
+		<VhWriteAppIconPng IconFile="$(_VhAppIconFile)" PngFolder="$(_VhAppIconFolder)" />
+		<ItemGroup>
+			<_VhAppIconPng Include="$(_VhAppIconFolder)\AppIcon*.png" />
+			<FileWrites Include="@(_VhAppIconPng)" />
+			<None Include="@(_VhAppIconPng)">
+				<Link>%(Filename)%(Extension)</Link>
+				<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+				<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+			</None>
+		</ItemGroup>
+	</Target>
+</Project>

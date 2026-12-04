@@ -1,0 +1,9 @@
+{
+  "profiles": {
+    "Connect.Win": {
+      "commandName": "Executable",
+      "executablePath": "dotnet",
+      "commandLineArgs": "$(TargetFileName) dev"
+    }
+  }
+}

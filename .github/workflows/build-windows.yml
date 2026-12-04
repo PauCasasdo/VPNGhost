@@ -25,14 +25,13 @@ jobs:
         working-directory: src/libs/AppUi/VpnHood.AppUi.Avalonia.Classic.Browser
         run: '& ./_publish.ps1'
 
-      - name: Build Windows app (publish + package)
+      - name: Build Windows app (dotnet publish)
         shell: pwsh
-        working-directory: src/apps/Client/Client.Windows.Web
-        run: '& ./_publish.ps1 -stage all'
+        run: dotnet publish src/apps/Client/Client.Windows.Web/VpnHood.App.Client.Windows.Web.csproj -c Release -r win-x64 --self-contained false
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: vpnhood-client-windows
-          path: pub/bin/**/VpnHoodClient/windows-web/**
+          path: src/apps/Client/Client.Windows.Web/bin/Release/**/publish/**
           retention-days: 5
